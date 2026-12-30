@@ -2,7 +2,7 @@
 //! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
 //! GPU page-table walker (`SysmemPageTree`).
 use crate::kernel_vec::KernelVec;
-use crate::rmapi_node;
+use crate::rmapi_node::{self, memory_os};
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
@@ -108,20 +108,6 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_uvm_cond_resched();
-    fn nv_rs_rmapi_os_page_dma_batch(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dmas_out: *mut u64,
-    ) -> u32;
-    fn nv_rs_rmapi_os_dma_single_seg(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dma_base_out: *mut u64,
-    ) -> u32;
     fn nv_rs_uvm_pt_location_vid() -> bool;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_os_page_dma_peek_batch(
@@ -687,6 +673,7 @@ impl SysmemPageTree {
                 ptr::addr_of_mut!((*dst).deferred_external_pins),
                 KernelVec::new(),
             );
+            ptr::write_volatile(ptr::addr_of_mut!((*dst).io_maps), KernelVec::new());
             ptr::write_volatile(ptr::addr_of_mut!((*dst).semaphore_pools), KernelVec::new());
             ptr::write_volatile(ptr::addr_of_mut!((*dst).unmapped), KernelVec::new());
         }
@@ -1517,6 +1504,16 @@ impl SysmemPageTree {
         })
     }
 
+    /// Even if a boundary split fails, clear any reachable interior PTEs.
+    fn clear_io_range(&mut self, entry: TreeIoMap) -> bool {
+        let (prep, _) = self.prepare_unmap_boundaries(entry.base, entry.length, SplitTlb::Locked);
+        let unmapped = self.unmap_range_best_effort(entry.base, entry.length);
+        if !unmapped {
+            self.note_refused_clear();
+        }
+        prep.is_ok() && unmapped
+    }
+
     /// Revoke all mappings of `token` in this tree, batching PTE unmaps behind one
     /// TLB invalidation. A failed clear or invalidate keeps the affected ranges on
     /// the tree and prevents release of the provider lease.
@@ -1529,20 +1526,8 @@ impl SysmemPageTree {
         self.revoke_io_token_with_dir(
             token,
             flush,
-            |va_token| {
-                let client = (va_token >> 32) as u32;
-                let handle = va_token as u32;
-                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
-                unsafe {
-                    let id = rmapi_node::uvm_rm_space_id(client, handle);
-                    let root = rmapi_node::vaspace_page_directory(client, handle);
-                    (root.is_some() || (id != 0 && gsp_backed)).then_some((id, root))
-                }
-            },
-            |client, handle, gsp| {
-                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
-                unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp) }
-            },
+            |token| current_tree_directory(token, gsp_backed),
+            unset_tree_directory,
         )
     }
 
@@ -1584,14 +1569,7 @@ impl SysmemPageTree {
                 continue;
             }
             found = true;
-            let (prep, _) =
-                self.prepare_unmap_boundaries(entry.base, entry.length, SplitTlb::Locked);
-            // A failed boundary split can still leave interior PTEs we can clear.
-            let unmapped = self.unmap_range_best_effort(entry.base, entry.length);
-            if !unmapped {
-                self.note_refused_clear();
-            }
-            self.io_maps.as_mut_slice()[i].unconfirmed = !(prep.is_ok() && unmapped);
+            self.io_maps.as_mut_slice()[i].unconfirmed = !self.clear_io_range(entry);
         }
         if !found {
             return true;
@@ -1642,12 +1620,10 @@ impl SysmemPageTree {
         if self.io_maps.is_empty() {
             return true;
         }
+        // A removed VA handle also has token 0 while a channel still owns the
+        // root (PendingRootRetirement). That tree must be clean before restart.
         if self.lost_and_stopped()
-            || (self.token == 0
-                && matches!(
-                    self.hold,
-                    TreeHold::PendingRootRetirement | TreeHold::PendingInvalidation
-                ))
+            || (self.token == 0 && self.hold == TreeHold::PendingInvalidation)
         {
             self.drop_io_token(token);
             return true;
@@ -1662,14 +1638,7 @@ impl SysmemPageTree {
             if entry.token != token {
                 continue;
             }
-            let (prep, _) =
-                self.prepare_unmap_boundaries(entry.base, entry.length, SplitTlb::Locked);
-            let unmapped = self.unmap_range_best_effort(entry.base, entry.length);
-            if !unmapped {
-                self.note_refused_clear();
-            }
-            if prep.is_ok()
-                && unmapped
+            if self.clear_io_range(entry)
                 && !had_pending_restore
                 && self.pending_big_restore.is_none()
                 && self.pending_orphan_clear.is_none()
@@ -4557,30 +4526,6 @@ fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
-/// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
-/// the batch size on `NO_MEMORY` (which `nv_rs_rmapi_os_page_dma_batch` returns if the
-/// per-call scan budget is exhausted on a 512-page batch) and propagating exact `NvStatus`.
-fn fetch_window_dmas(
-    start_page: u64,
-    out: &mut [u64],
-    fetch: &mut impl FnMut(u64, &mut [u64]) -> u32,
-) -> Result<(), NvStatus> {
-    let mut done = 0usize;
-    let mut chunk = out.len();
-    while done < out.len() {
-        let step = chunk.min(out.len() - done);
-        let rc = fetch(start_page + done as u64, &mut out[done..done + step]);
-        if rc == 0 {
-            done += step;
-        } else if rc == status::NO_MEMORY.0 && step > 1 {
-            chunk = (step / 2).max(1);
-        } else {
-            return Err(NvStatus(rc));
-        }
-    }
-    Ok(())
-}
-
 /// Where the DMA addresses of an external sysmem mapping come from.
 enum SysmemDmaSource<F> {
     /// One DMA segment holds the whole mapping and starts at this address. It was looked up before the first window, so
@@ -4854,7 +4799,7 @@ where
                 // Up to 15 earlier windows can be staged here: a batch is looked up window by window and then
                 // written, where stock queries up to 96 KiB of PTEs in one call and then writes them (stock
                 // divergence SD-84, also for the single segment above).
-                if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                if let Err(st) = memory_os::fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
                     // The staged windows precede this one, so they are written first and a failure of that write is
                     // reported.
                     batch_2m.flush(tree).map_err(|landed| batch_failed(committed, landed))?;
@@ -5058,30 +5003,8 @@ fn map_external_sysmem_runs(
         prot,
         cached,
         kind,
-        |page, count| {
-            let mut dma_base = 0u64;
-            // SAFETY: `&mut dma_base` is a valid, aligned out-pointer for this FFI call.
-            let rc = unsafe {
-                nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base)
-            };
-            if rc == 0 {
-                Ok(dma_base)
-            } else {
-                Err(NvStatus(rc))
-            }
-        },
-        |page, out| {
-            // SAFETY: `out.as_mut_ptr()` points to `out.len()` writable `u64` elements.
-            unsafe {
-                nv_rs_rmapi_os_page_dma_batch(
-                    gpu_id,
-                    token,
-                    page,
-                    out.len() as u64,
-                    out.as_mut_ptr(),
-                )
-            }
-        },
+        |page, count| memory_os::dma_single_seg(gpu_id, token, page, count),
+        |page, out| memory_os::page_dma_batch(gpu_id, token, page, out),
     )
 }
 
@@ -5214,6 +5137,24 @@ fn rm_root_in_use(id: u64, gpu: u32, root: u64, sysmem: bool) -> bool {
     unsafe { rmapi_node::uvm_root_in_use(id, gpu, root, sysmem) }
 }
 
+/// A GSP UNSET can still be outstanding after the local directory was cleared.
+/// Keep the RM space identity in that case so only its own tree retries the UNSET.
+fn current_tree_directory(token: u64, gsp_backed: bool) -> Option<(u64, Option<PageDir>)> {
+    let client = (token >> 32) as u32;
+    let handle = token as u32;
+    // SAFETY: the caller holds the RM and UVM locks across lookup and any resulting UNSET.
+    unsafe {
+        let id = rmapi_node::uvm_rm_space_id(client, handle);
+        let root = rmapi_node::vaspace_page_directory(client, handle);
+        (root.is_some() || (id != 0 && gsp_backed)).then_some((id, root))
+    }
+}
+
+fn unset_tree_directory(client: u32, handle: u32, gsp_backed: bool) -> NvStatus {
+    // SAFETY: the caller holds the RM and UVM locks protecting the node and engines.
+    unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) }
+}
+
 fn retry_tree_removal(
     tree: &mut SysmemPageTree,
     pools: &mut SemaphorePoolTable,
@@ -5221,23 +5162,8 @@ fn retry_tree_removal(
     let gsp_backed = tree.gsp_backed;
     tree.retry_failed_removal(
         pools,
-        |token| {
-            let client = (token >> 32) as u32;
-            let handle = token as u32;
-            unsafe {
-                let id = rmapi_node::uvm_rm_space_id(client, handle);
-                let root = rmapi_node::vaspace_page_directory(client, handle);
-                (root.is_some() || (id != 0 && gsp_backed)).then_some((id, root))
-            }
-        },
-        |token| unsafe {
-            rmapi_node::set_vaspace_page_directory(
-                (token >> 32) as u32,
-                token as u32,
-                None,
-                gsp_backed,
-            )
-        },
+        |token| current_tree_directory(token, gsp_backed),
+        |token| unset_tree_directory((token >> 32) as u32, token as u32, gsp_backed),
         rm_root_in_use,
         invalidate_semaphore_tlb,
     )
@@ -7506,9 +7432,7 @@ impl Backend for KernelUvmBackend {
         Ok(quarantine_tree_with(
             tree,
             unbind_pdb,
-            |client, handle, gsp_backed| unsafe {
-                rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
-            },
+            unset_tree_directory,
         ))
     }
 
@@ -10846,6 +10770,7 @@ unsafe fn release_file(file: *mut UvmFile) {
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
+    // SAFETY: the caller holds both locks, serializing the global tree and pool tables.
     unsafe {
         with_rmapi_lock(|| {
             drain_deferred_tlb_and_frees(true);
@@ -10854,9 +10779,7 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             let mut pending_unset = false;
             for tree in trees.iter_mut() {
-                if !retry_live_quarantine_unset(tree, |client, handle, gsp_backed| {
-                    rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
-                }) {
+                if !retry_live_quarantine_unset(tree, current_tree_directory, unset_tree_directory) {
                     pending_unset = true;
                 }
             }
@@ -10880,9 +10803,10 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
 }
 
 /// Retries one deferred quarantine `UNSET` on a still-live registered tree (`token != 0`).
-/// Returns `true` if no further retry is needed, `false` if `UNSET` remains unconfirmed.
+/// Returns `false` only when the worker should retry an unconfirmed UNSET on this root.
 fn retry_live_quarantine_unset(
     tree: &mut SysmemPageTree,
+    current: impl FnOnce(u64, bool) -> Option<(u64, Option<PageDir>)>,
     unset: impl FnOnce(u32, u32, bool) -> NvStatus,
 ) -> bool {
     if !tree.active
@@ -10891,6 +10815,11 @@ fn retry_live_quarantine_unset(
         || tree.token == 0
         || !tree.hold.takes_new_mappings()
     {
+        return true;
+    }
+    // A different handle can install a new root between attempts. Leave this tree
+    // quarantined until rebind or teardown, without rescheduling for a foreign root.
+    if !tree.va_space_owns_dir(current(tree.token, tree.gsp_backed)) {
         return true;
     }
     let client = (tree.token >> 32) as u32;
@@ -15763,11 +15692,23 @@ pub(crate) mod tests {
         tree.tlb_rollback_pending = false;
         assert!(tree.is_quarantined());
         assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
-        assert!(!retry_live_quarantine_unset(&mut tree, |_, _, _| {
+        let own = PageDir { address: tree.root_phys, entries: 512, sysmem: true };
+        let current = |_, _| Some((0, Some(own)));
+        assert!(!retry_live_quarantine_unset(&mut tree, current, |_, _, _| {
             status::BUSY_RETRY
         }));
+        // A delayed retry must never unset a replacement on a shared space or a recycled handle.
+        let other = PageDir { address: own.address + PAGE_4K, ..own };
+        for replacement in [Some((0, Some(other))), Some((1, Some(own))), None] {
+            assert!(retry_live_quarantine_unset(
+                &mut tree,
+                |_, _| replacement,
+                |_, _, _| panic!("foreign directory"),
+            ));
+            assert!(tree.is_quarantined() && !tree.pdb_detached);
+        }
         assert!(tree.quarantine_unset_pending);
-        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| status::OK));
+        assert!(retry_live_quarantine_unset(&mut tree, current, |_, _, _| status::OK));
         assert!(tree.pdb_detached);
         assert!(!tree.quarantine_unset_pending);
 
@@ -15785,6 +15726,7 @@ pub(crate) mod tests {
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         assert!(retry_live_quarantine_unset(
             &mut tree,
+            |_, _| unreachable!(),
             |_, _, _| unreachable!()
         ));
 
@@ -15796,6 +15738,7 @@ pub(crate) mod tests {
         assert_eq!(tree.hold, TreeHold::Kept);
         assert!(retry_live_quarantine_unset(
             &mut tree,
+            |_, _| unreachable!(),
             |_, _, _| unreachable!()
         ));
 
@@ -27071,6 +27014,7 @@ pub(crate) mod tests {
             trees.as_mut_slice()[held_slot].vid_lost = true;
             assert!(trees.as_slice()[held_slot].lost_and_stopped());
             assert!(retry_io_retire_gpu(GPU, TOKEN, false));
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             assert!(trees.as_slice()[held_slot].io_maps.is_empty());
 
             let mut pools = SemaphorePoolTable::new();
@@ -27733,7 +27677,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn peer_io_quiesced_retire_clears_a_root_still_held_by_rm() {
+        check_peer_io_quiesced_retirement(true);
+    }
+
+    #[test]
     fn peer_io_quiesced_retire_keeps_record_when_surviving_tree_cannot_clear_ptes() {
+        check_peer_io_quiesced_retirement(false);
+    }
+
+    fn check_peer_io_quiesced_retirement(removed: bool) {
         const GPU: u32 = 0x0007_032b;
         const IO_TOK: u64 = 0xdead_5001;
         const BASE: u64 = 0x6_0000_0000;
@@ -27744,7 +27697,18 @@ pub(crate) mod tests {
         tree.owner = 1;
         assert!(tree.reserve_io_maps(1));
         assert!(tree.map_page_4k(BASE, 0x8a00_0000, false, Protection::ReadWrite, false));
-        tree.record_io_map(IO_TOK, BASE, PAGE_4K, false);
+        tree.record_io_map(IO_TOK, BASE, PAGE_4K, removed);
+        let mut pools = SemaphorePoolTable::new();
+        if removed {
+            // The VA handle is gone, but a channel can reach the same root after restart.
+            tree.finish_va_space_removal(
+                status::OK,
+                &mut pools,
+                |_, _, _, _| true,
+                |_, _| unreachable!(),
+            );
+            assert_eq!((tree.token, tree.hold), (0, TreeHold::PendingRootRetirement));
+        }
         assert_ne!(read_pte(&tree, BASE), 0);
 
         // Pending orphan clear leaves PTE state unresolved: quiesced retire must retain.
@@ -27769,8 +27733,8 @@ pub(crate) mod tests {
             // Once unresolved split/orphan state clears, quiesced retire succeeds cleanly.
             trees.as_mut_slice()[slot].pending_orphan_clear = None;
             assert!(retry_io_retire_gpu(GPU, IO_TOK, true));
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             assert!(trees.as_slice()[slot].io_maps.is_empty());
-            let mut pools = SemaphorePoolTable::new();
             trees.as_mut_slice()[slot].destroy(&mut pools);
         }
     }

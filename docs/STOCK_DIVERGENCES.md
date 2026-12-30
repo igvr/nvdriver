@@ -276,31 +276,29 @@ Existing entries keep their original numbers.
   mapping whose PFNs are contiguous and have no `struct page` becomes an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` of
   type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY` without requiring a peer provider revocation contract; any other range
   is refused with `NV_ERR_INVALID_ADDRESS`.
-- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` (`0x27`, class `0x71`) and `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a` fn 27,
-  `NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR`) fast-reject `VM_IO | VM_PFNMAP` VMAs before host-RAM pin-budget charging or
-  `struct page *` allocation, then validate the contiguous non-RAM PFN span in `nv_rs_rmapi_os_lookup_user_io`
-  (`follow_pfnmap_start` on 6.12+, `follow_pte` on 5.15–6.11, read-only `follow_pfn` fallback). A range backed by a
-  registered cooperative BAR provider (`kernel-open/nvidia/io_mem_provider.h`:
-  `nv_rs_io_mem_provider_register`, `nv_rs_io_mem_provider_revoke`, `nv_rs_io_mem_provider_wait_drained_timeout`,
-  `nv_rs_io_mem_provider_unregister`) is imported as `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`, routed via
-  `pci_p2pdma_distance` + `NVreg_GrdmaPciTopoCheckOverride` (matching `dmabuf_p2p.c` SD-45: `0` warns and allows
-  host-bridge routes, `1` allows silently, `2` refuses all) + ACS checks (bus-direct under a common switch without
-  ACS redirect, or `dma_map_resource` through the host bridge / IOMMU), mapped uncached (`VOL = 1`, `SYS_COH`, `DEVICE_READ_ONLY` enforced across native
-  RM, GSP-RM, and integrated UVM), refused for CPU `MAP_MEMORY` (`0x4e`), `EXPORT_OBJECT_TO_FD` (`0x3d05`),
-  Memory Mapper (`0x00fe`), and the optional UVM bridge (`NV_ERR_NOT_SUPPORTED`), and revoked synchronously via
-  `mmu_interval_notifier` or `nv_rs_io_mem_provider_revoke`.
-  Uncooperative `VM_IO | VM_PFNMAP` mappings (such as raw sysfs `resourceN` without a registered provider),
-  non-PCI MMIO mappings, kernels without `CONFIG_MMU_NOTIFIER`, writable imports on `follow_pfn`-only kernels,
-  and other `NVOS32_DESCRIPTOR_TYPE_*` descriptor types beyond `PAGE_ARRAY` / `IO_MEMORY` remain refused with
-  `NV_ERR_NOT_SUPPORTED`; ranges outside a valid single `VM_IO | VM_PFNMAP` mapping return stock's
-  `NV_ERR_INVALID_ADDRESS`. If a GPU fails to confirm TLB invalidation on teardown, writable PTEs are cleared and
-  UVM PDB detach/quarantine is attempted while the DMA mapping and provider lease remain retained
-  (`RETAINED_PENDING`, `nv_rs_io_mem_provider_revoke` returning `-EBUSY`) until a live retry succeeds or confirmed
-  GPU DMA quiescence retires the GPU (matching HMM SD-269).
-- **Why:** A `file` or `pci_dev` reference alone cannot stop a peer driver from disabling BAR decode, resetting, or
-  reassigning BAR resources while a GPU still has live translations; requiring an explicit cooperative provider
-  (`io_mem_provider.h`) gives downstream peer drivers (such as an NVMe CMB/doorbell provider) an explicit acquire,
-  revoke, and drain contract aligned with Linux PCI P2P lifetime rules.
+- **nvdriver** handles `NV_ESC_RM_ALLOC_MEMORY` (`0x27`, class `0x71`) and `NV_ESC_RM_VID_HEAP_CONTROL`
+  (`0x4a`, function 27) through the same import path. For a `VM_IO` or `VM_PFNMAP` VMA it skips host RAM pin
+  accounting and page-array allocation. The first PFN identifies the provider. After installing an MMU interval
+  notifier, the driver rechecks the file, permissions, BAR decode and contiguous non-RAM PFNs before publication.
+  See [kernel compatibility](KERNEL_COMPAT.md) for the available PFN walkers.
+  - **Routing.** `NVreg_GrdmaPciTopoCheckOverride` follows SD-45. Value 0 warns on unverified routes where
+    topology checks are available, 1 suppresses that warning, and 2 refuses peer DMA. For a direct route the
+    driver checks ACS request redirect, completion redirect and egress control at both physical endpoints and
+    along the path through their common bridge. Host-bridge routes use `dma_map_resource`.
+  - **Mappings.** Native RM, GSP-RM and integrated UVM enforce `DEVICE_READ_ONLY` and map the BAR uncached
+    (`VOL = 1`, `SYS_COH`). CPU `MAP_MEMORY`, single and batch FD export, Memory Mapper and the optional UVM
+    bridge return `NV_ERR_NOT_SUPPORTED`.
+  - **Refusals.** An invalid range or insufficient VMA permissions return `NV_ERR_INVALID_ADDRESS`.
+    A valid I/O mapping without a cooperative provider (including a raw sysfs `resourceN`), a missing notifier
+    or PFN walk API, or a writable import with only `follow_pfn` returns `NV_ERR_NOT_SUPPORTED`. Only
+    `PAGE_ARRAY` and `IO_MEMORY` OS descriptors are supported.
+  - **Revocation.** The notifier and `nv_rs_io_mem_provider_revoke` synchronously attempt GPU teardown.
+    If teardown is unconfirmed, the driver retains the DMA mapping and lease (`RETAINED_PENDING`, `-EBUSY`).
+    A deferred UVM detach rechecks the VA space and root before UNSET. Even after DMA stops, a channel
+    may still hold the old root. Its peer PTEs must be cleared before release so they cannot return on restart.
+- **Why** the [provider contract](../kernel-open/nvidia/io_mem_provider.h) matters. Holding a file or PCI device
+  reference alone cannot prevent a peer driver from disabling BAR decode, resetting the device or reassigning
+  the extent. The provider keeps the extent valid until the last release callback completes.
 - **Stock's likely reason:** Stock permits importing uncooperative raw BAR mappings on x86/Linux without an
   in-kernel peer revocation contract (gated by `CAP_SYS_ADMIN` or `peerMappingOverride`).
 - **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterMapped | cudaHostRegisterIoMemory` fails with
@@ -312,13 +310,12 @@ Existing entries keep their original numbers.
   `nv_rs_rmapi_gpu_io_quiesced_{locked,unlocked}`), `kernel-open/nvidia/pci_driver.c`,
   `kernel-open/nvidia/uvm_node.c`, `src/nvidia/src/rmapi/{memory,gpu,node,system}.rs`,
   `src/nvidia/kernel/{rmapi_node,rmapi_memory,rmapi_engine,gsp_route,uvm_node,uvm_interface_ffi}.rs`.
-- **Status:** Open. Verified offline via the stock R580 binary oracle (`check_rmapi_memory_binary.py --io-memory`),
-  Rust core/UVM/RM unit suites, host C probes (4 KiB and 64 KiB `PAGE_SHIFT`, `follow_pfnmap_start` / `follow_pte` /
-  `follow_pfn` compat harnesses, ASan+UBSan GCC/Clang), Linux 7.4.0 module build and codegen gates, and 4 live
-  Linux 7.4.0 QEMU TCG boots (common PCIe switch `p2pdma_dist >= 0` and separate root ports `p2pdma_dist < 0`,
-  direct and strict VT-d IOMMU, `NVreg_GrdmaPciTopoCheckOverride=0/1/2`) using a cooperative `ivshmem-plain` BAR
-  provider over `nv_rs_io_mem_provider_*`; not yet validated on physical NVIDIA GPU + physical peer PCIe endpoint
-  hardware with real CUDA workloads.
+- **Status** remains open. Checks include the stock R580 binary oracle (`check_rmapi_memory_binary.py --io-memory`),
+  Rust core and kernel tests, 4 KiB and 64 KiB host fixtures, and Linux 5.15, 6.8 and 7.4 module builds.
+  Linux 7.4 QEMU TCG tests covered a cooperative `ivshmem-plain` provider under a common switch and separate
+  root ports with override values 0, 1 and 2. A `pci-testdev` provider also exercised both allocation APIs
+  with and without strict VT-d. These tests cover import, lifetime and cleanup. A physical GPU and peer
+  endpoint are still needed to verify CUDA MMIO data transfers.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 

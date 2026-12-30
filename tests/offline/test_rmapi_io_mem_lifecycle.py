@@ -271,10 +271,24 @@ static inline bool IS_ERR(const void *ptr) {
 }
 static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
 
-static inline void *kzalloc(size_t sz, unsigned gfp) { (void)gfp; return calloc(1, sz); }
-static inline void *kvzalloc(size_t sz, unsigned gfp) { (void)gfp; return calloc(1, sz); }
-static inline void kfree(const void *p) { free((void *)p); }
-static inline void kvfree(const void *p) { free((void *)p); }
+static _Thread_local int fail_nth_alloc;
+static _Atomic int live_allocs;
+static inline void *kzalloc(size_t sz, unsigned gfp) {
+    (void)gfp;
+    if (fail_nth_alloc && --fail_nth_alloc == 0)
+        return NULL;
+    void *p = calloc(1, sz);
+    if (p)
+        atomic_fetch_add(&live_allocs, 1);
+    return p;
+}
+static inline void kfree(const void *p) {
+    if (p)
+        assert(atomic_fetch_sub(&live_allocs, 1) > 0);
+    free((void *)p);
+}
+#define kvzalloc kzalloc
+#define kvfree kfree
 
 /* Rust owner state transitions */
 extern u8 nv_rs_io_owner_invalidate_action(const u8 *state, bool *revoked);
@@ -369,15 +383,19 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t cv;
     unsigned long seq;
+    _Atomic int *check_module_refs;
 } wait_queue_head_t;
 
 static inline void init_waitqueue_head(wait_queue_head_t *wq) {
     pthread_mutex_init(&wq->lock, NULL);
     pthread_cond_init(&wq->cv, NULL);
     wq->seq = 0;
+    wq->check_module_refs = NULL;
 }
 static inline void wake_up_all(wait_queue_head_t *wq) {
     pthread_mutex_lock(&wq->lock);
+    if (wq->check_module_refs)
+        assert(atomic_load(wq->check_module_refs) == 1);
     wq->seq++;
     pthread_cond_broadcast(&wq->cv);
     pthread_mutex_unlock(&wq->lock);
@@ -464,6 +482,7 @@ struct workqueue_struct {
     pthread_t thread;
     struct work_struct *head, *tail;
     struct work_struct *active;
+    _Atomic unsigned int flushes;
     bool paused;
     bool stop;
 };
@@ -551,6 +570,7 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 static void flush_work(struct work_struct *w) {
     struct workqueue_struct *wq = w->wq;
     if (!wq) return;
+    atomic_fetch_add(&wq->flushes, 1);
     /* The worker clears pending before running the callback. */
     pthread_mutex_lock(&wq->lock);
     while (atomic_load(&w->pending) || wq->active == w) {
@@ -932,6 +952,7 @@ static int test_acquire(void *p, u64 off, u64 len, bool w) {
 }
 static void test_release(void *p) {
     struct test_priv *tp = p;
+    assert(!tls_alloc_lock_held && !tls_provider_lock_held);
     u64 want_magic = tp->expect_magic ? tp->expect_magic : 0x50ee7001ULL;
     assert(tp->magic == want_magic);
     int d = atomic_load(&tp->delay_release_us);
@@ -1079,16 +1100,72 @@ static void test_scenario_2_schedule_release_kref_orderings(struct pci_dev *pdev
 static void s3_trigger_early_inv(struct mmu_interval_notifier *mni) {
     fire_mni_invalidate(mni);
 }
-static void *s3_revoke_thread(void *arg) {
+static void *revoke_and_expect_drained(void *arg) {
     struct nv_rs_io_mem_provider *prov = arg;
     assert(nv_rs_io_mem_provider_revoke(prov) == 0);
     return NULL;
 }
+
+static void test_provider_drain_accounting(struct pci_dev *pdev, struct module *mod) {
+    struct file f = { .refcnt = 1, .tag = 301 };
+    struct test_priv tp = { .magic = 0x50ee7001ULL };
+    struct nv_rs_io_mem_provider *prov = make_provider(pdev, &f, &tp, mod);
+    struct workqueue_struct *wq = nv_rs_ext_release_wq;
+    u64 tokens[32];
+    pthread_t revoker;
+
+    g_walk_file = &f;
+    g_walk_phys = pdev->bar_start[2];
+    for (size_t i = 0; i < ARRAY_SIZE(tokens); i++)
+        assert(nv_rs_rmapi_os_lookup_user_io(0x100000 + i * PAGE_SIZE,
+                                             PAGE_SIZE >> 12, true, &tokens[i]) == 0);
+
+    /* Hold every release until the revoker starts flushing the full batch. */
+    assert(prov->drain_wq.seq == 0);
+    unsigned int flushes = atomic_load(&wq->flushes);
+    wq_set_paused(wq, true);
+    assert(pthread_create(&revoker, NULL, revoke_and_expect_drained, prov) == 0);
+    while (atomic_load(&wq->flushes) == flushes)
+        sched_yield();
+    assert(atomic_load(&tp.releases) == 0);
+    wq_set_paused(wq, false);
+    pthread_join(revoker, NULL);
+    assert(atomic_load(&tp.releases) == (int)ARRAY_SIZE(tokens));
+    assert(atomic_load(&wq->flushes) - flushes == ARRAY_SIZE(tokens));
+    /* Only the last lease and the end of the serialized revoke wake waiters. */
+    assert(prov->drain_wq.seq == 2);
+    for (size_t i = 0; i < ARRAY_SIZE(tokens); i++)
+        drop_user_token(tokens[i]);
+    nv_rs_io_mem_provider_unregister(prov);
+}
+
+static void test_provider_early_abort(struct pci_dev *pdev, struct module *mod) {
+    struct file f = { .refcnt = 1, .tag = 302 };
+    struct test_priv tp = { .magic = 0x50ee7001ULL };
+    struct nv_rs_io_mem_provider *prov = make_provider(pdev, &f, &tp, mod);
+    g_walk_file = &f;
+    g_walk_phys = pdev->bar_start[2];
+    /* Every abort must drop the module pin before signalling a drained provider. */
+    prov->drain_wq.check_module_refs = &mod->refcnt;
+    for (int step = 0; step < 3; step++) {
+        u64 tok = 0;
+        atomic_store(&tp.fail_acquire, step == 0);
+        fail_nth_alloc = step;
+        u32 status = nv_rs_rmapi_os_lookup_user_io(0x300000, PAGE_SIZE >> 12, true, &tok);
+        assert(fail_nth_alloc == 0);
+        assert(status == (step ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_INVALID_ADDRESS));
+        assert(tok == 0 && prov->leases == 0 && prov->activating == 0);
+        assert(atomic_load(&tp.acquires) == step && atomic_load(&tp.releases) == step);
+        assert(atomic_load(&f.refcnt) == 1 && atomic_load(&mod->refcnt) == 1);
+    }
+    nv_rs_io_mem_provider_unregister(prov);
+}
+
 static pthread_t g_s3_rev_tid;
 static struct nv_rs_io_mem_provider *g_s3_rev_arg;
 static void s3_spawn_rev(struct mmu_interval_notifier *mni) {
     (void)mni;
-    assert(pthread_create(&g_s3_rev_tid, NULL, s3_revoke_thread, g_s3_rev_arg) == 0);
+    assert(pthread_create(&g_s3_rev_tid, NULL, revoke_and_expect_drained, g_s3_rev_arg) == 0);
     for (;;) {
         bool revoking;
         mutex_lock(&nv_rs_io_mem_provider_lock);
@@ -1805,6 +1882,8 @@ int main(void) {
 
     test_scenario_1_provider_vs_mni_overlap(&mm, &pdev, &mod);
     test_scenario_2_schedule_release_kref_orderings(&pdev, &mod);
+    test_provider_drain_accounting(&pdev, &mod);
+    test_provider_early_abort(&pdev, &mod);
     test_scenario_3_early_invalidate_during_activation(&pdev, &mod);
     test_scenario_4_synchronous_mni_contract(&pdev, &mod);
     test_scenario_5_retained_pending_retry_and_file_reuse(&pdev, &mod);
@@ -1817,7 +1896,8 @@ int main(void) {
     assert(atomic_load(&mm.mm_count) == 1);
     assert(atomic_load(&pdev.refcnt) == 1);
     assert(atomic_load(&mod.refcnt) == 1);
-    printf("peer_io_mem_lifecycle (PAGE_SIZE=%llu): all 8 multithreaded stress scenarios passed\n",
+    assert(atomic_load(&live_allocs) == 0);
+    printf("peer_io_mem_lifecycle (PAGE_SIZE=%llu): all lifecycle scenarios passed\n",
            (unsigned long long)PAGE_SIZE);
     return 0;
 }
@@ -1946,6 +2026,46 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             )
             run_probe(exe, "peer_io_fast_reject", timeout=30)
 
+    def test_kernel_probes_distinguish_pte_signatures_and_optional_pfnmap_mask(self):
+        # Parse the production Make conditions, including branches skipped on this host.
+        with tempfile.TemporaryDirectory(prefix="peer_io_probes_") as tmp:
+            root = Path(tmp)
+            headers = root / "include/linux"
+            headers.mkdir(parents=True)
+            (root / "Makefile").write_text(
+                f"include {ROOT}/kernel-open/compat_probes.mk\n"
+                "flags:\n\t@echo $(ccflags-y)\n",
+                encoding="utf-8",
+            )
+            pte = "int follow_pte(struct %s *arg, unsigned long addr, pte_t **pte, spinlock_t **ptl);\n"
+            pfn = "int follow_pfn(struct vm_area_struct *vma, unsigned long addr, unsigned long *pfn);\n"
+            pfnmap = (
+                "struct follow_pfnmap_args {\n    unsigned long pfn;\n%s};\n"
+                "int follow_pfnmap_start(struct follow_pfnmap_args *args);\n"
+                "void follow_pfnmap_end(struct follow_pfnmap_args *args);\n"
+            )
+            for header, exports, expected in (
+                (pte % "mm_struct" + pfn, "follow_pte follow_pfn", {"HAVE_FOLLOW_PTE", "HAVE_FOLLOW_PFN"}),
+                (pte.replace("struct %s", "\n    struct %s") % "vm_area_struct",
+                 "follow_pte", {"HAVE_FOLLOW_PTE", "FOLLOW_PTE_ARG1_VMA"}),
+                (pfnmap % "", "follow_pfnmap_start", set()),
+                (pfnmap % "", "follow_pfnmap_start follow_pfnmap_end", {"HAVE_FOLLOW_PFNMAP_START"}),
+                (pfnmap % "    unsigned long addr_mask;\n", "follow_pfnmap_start follow_pfnmap_end",
+                 {"HAVE_FOLLOW_PFNMAP_START", "HAVE_FOLLOW_PFNMAP_ADDR_MASK"}),
+            ):
+                with self.subTest(header=header, exports=exports):
+                    (headers / "mm.h").write_text(header, encoding="utf-8")
+                    (root / "Module.symvers").write_text(exports, encoding="utf-8")
+                    flags = subprocess.run(
+                        ["make", "-s", "flags", "srctree=.", "objtree=.", "SRCARCH=x86"],
+                        cwd=root, capture_output=True, text=True, timeout=COMPILE_TIMEOUT,
+                    )
+                    self.assertEqual(flags.returncode, 0, flags.stderr)
+                    self.assertEqual(
+                        {flag.removeprefix("-DNV_RS_") for flag in flags.stdout.split() if "FOLLOW_" in flag},
+                        expected,
+                    )
+
     def test_pfn_span_walk_skips_huge_pfnmaps_and_batches_pmd_ptes(self):
         c_src = RMAPI_NODE_C.read_text(encoding="utf-8")
         walk_code = "\n\n".join(
@@ -1965,6 +2085,9 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
                 ("MODE_PFNMAP", 16),
                 ("MODE_PFNMAP_NO_MASK", 12),
                 ("MODE_FOLLOW_PTE", 12),
+                ("MODE_FOLLOW_PTE", 16),
+                ("MODE_FOLLOW_PFN", 12),
+                ("MODE_NO_WALKER", 12),
             ):
                 exe = tmp_path / f"pfn_walk_{mode}_{page_shift}"
                 subprocess.run(
@@ -2149,6 +2272,7 @@ typedef uint64_t u64;
 #define VM_READ 0x1UL
 #define VM_WRITE 0x2UL
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1eU
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56U
 #define min(a, b) ((a) < (b) ? (a) : (b))
 
 struct file { int refs; };
@@ -2162,7 +2286,7 @@ typedef struct { u64 val; } pte_t;
 typedef int spinlock_t;
 
 static u64 g_walks, g_ram_pfn = U64_MAX;
-static u64 g_base_pfn = 0x80000ULL;
+#define BASE_PFN 0x80000ULL
 static unsigned long g_vma_start = 0x10000000UL;
 static struct file *get_file(struct file *f) { f->refs++; return f; }
 static struct vm_area_struct *find_vma_intersection(struct mm_struct *mm, unsigned long s, unsigned long e) {
@@ -2189,7 +2313,7 @@ static bool g_pfnmap_writable = true;
 static u64 g_discontig_addr = U64_MAX;
 static int follow_pfnmap_start(struct follow_pfnmap_args *args) {
     g_walks++;
-    args->pfn = g_base_pfn + ((args->address - g_vma_start) >> PAGE_SHIFT);
+    args->pfn = BASE_PFN + ((args->address - g_vma_start) >> PAGE_SHIFT);
     if (args->address >= g_discontig_addr)
         args->pfn += 7;
     args->addr_mask = g_addr_mask;
@@ -2209,11 +2333,20 @@ struct follow_pfnmap_args {
 };
 static int follow_pfnmap_start(struct follow_pfnmap_args *args) {
     g_walks++;
-    args->pfn = g_base_pfn + ((args->address - g_vma_start) >> PAGE_SHIFT);
+    args->pfn = BASE_PFN + ((args->address - g_vma_start) >> PAGE_SHIFT);
     args->writable = true;
     return 0;
 }
 static void follow_pfnmap_end(struct follow_pfnmap_args *args) { (void)args; }
+#endif
+
+#ifdef MODE_FOLLOW_PFN
+#define NV_RS_HAVE_FOLLOW_PFN 1
+static int follow_pfn(struct vm_area_struct *vma, unsigned long address, unsigned long *pfn) {
+    g_walks++;
+    *pfn = BASE_PFN + ((address - vma->vm_start) >> PAGE_SHIFT);
+    return 0;
+}
 #endif
 
 #ifdef MODE_FOLLOW_PTE
@@ -2260,16 +2393,16 @@ int main(void) {
     /* 1. Full 8 MiB huge-PMD range walks once per PMD (4 walks total instead of 2048). */
     g_walks = 0; g_ram_pfn = U64_MAX; g_discontig_addr = U64_MAX; g_pfnmap_writable = true;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) == 0);
-    assert(phys == (g_base_pfn << PAGE_SHIFT) && g_walks == 4);
+    assert(phys == (BASE_PFN << PAGE_SHIFT) && g_walks == 4);
 
     /* 2. Unaligned start/end inside PMDs crosses 3 PMDs in 3 walks. */
     g_walks = 0;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start + 3 * PAGE_SIZE,
                                         2 * PAGES_PER_PMD + 5, true, false, &phys, &out_f) == 0);
-    assert(phys == ((g_base_pfn + 3) << PAGE_SHIFT) && g_walks == 3);
+    assert(phys == ((BASE_PFN + 3) << PAGE_SHIFT) && g_walks == 3);
 
     /* 3. Mid-span RAM PFN inside a huge PMD is still rejected. */
-    g_ram_pfn = g_base_pfn + PAGES_PER_PMD + 17;
+    g_ram_pfn = BASE_PFN + PAGES_PER_PMD + 17;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) ==
            NV_RS_STATUS_INVALID_ADDRESS);
     g_ram_pfn = U64_MAX;
@@ -2291,31 +2424,49 @@ int main(void) {
     /* Linux 6.12 follow_pfnmap_args without addr_mask advances one page per call. */
     g_walks = 0; g_ram_pfn = U64_MAX;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, true, false, &phys, &out_f) == 0);
-    assert(phys == (g_base_pfn << PAGE_SHIFT) && g_walks == 8);
+    assert(phys == (BASE_PFN << PAGE_SHIFT) && g_walks == 8);
+#endif
+
+#if defined(MODE_FOLLOW_PFN) || defined(MODE_NO_WALKER)
+    vma.vm_flags &= ~VM_WRITE;
+    assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, true, false, &phys, &out_f) ==
+           NV_RS_STATUS_INVALID_ADDRESS);
+    vma.vm_flags |= VM_WRITE;
+    assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, true, false, &phys, &out_f) ==
+           NV_RS_STATUS_NOT_SUPPORTED);
+    assert(g_walks == 0 && !out_f);
+#ifdef MODE_FOLLOW_PFN
+    assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, false, false, &phys, &out_f) == 0);
+    assert(phys == (BASE_PFN << PAGE_SHIFT) && g_walks == 8);
+#else
+    assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, false, false, &phys, &out_f) ==
+           NV_RS_STATUS_NOT_SUPPORTED);
+    assert(!out_f && !phys);
+#endif
 #endif
 
 #ifdef MODE_FOLLOW_PTE
     g_ptes = calloc(TOTAL_PAGES, sizeof(pte_t));
     assert(g_ptes != NULL);
     for (u64 i = 0; i < TOTAL_PAGES; i++)
-        g_ptes[i].val = ((g_base_pfn + i) << 12) | 3ULL;
+        g_ptes[i].val = ((BASE_PFN + i) << 12) | 3ULL;
 
     /* 1. Full 8 MiB (2048 x 4K pages) takes 4 follow_pte() calls (once per PMD). */
     g_walks = 0; g_ram_pfn = U64_MAX;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) == 0);
-    assert(phys == (g_base_pfn << PAGE_SHIFT) && g_walks == 4);
+    assert(phys == (BASE_PFN << PAGE_SHIFT) && g_walks == 4);
 
     /* 2. Unaligned start/end spanning 3 PMDs takes 3 follow_pte() calls. */
     g_walks = 0;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start + 7 * PAGE_SIZE,
                                         2 * PAGES_PER_PMD + 3, true, false, &phys, &out_f) == 0);
-    assert(phys == ((g_base_pfn + 7) << PAGE_SHIFT) && g_walks == 3);
+    assert(phys == ((BASE_PFN + 7) << PAGE_SHIFT) && g_walks == 3);
 
     /* 3. Non-present PTE in middle of PMD 1 is rejected. */
     g_ptes[PAGES_PER_PMD + 19].val = 0;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) ==
            NV_RS_STATUS_INVALID_ADDRESS);
-    g_ptes[PAGES_PER_PMD + 19].val = ((g_base_pfn + PAGES_PER_PMD + 19) << 12) | 3ULL;
+    g_ptes[PAGES_PER_PMD + 19].val = ((BASE_PFN + PAGES_PER_PMD + 19) << 12) | 3ULL;
 
     /* 4. Read-only PTE in middle of PMD 2 rejects writable, allows read-only. */
     g_ptes[2 * PAGES_PER_PMD + 33].val &= ~2ULL;
@@ -2325,13 +2476,13 @@ int main(void) {
     g_ptes[2 * PAGES_PER_PMD + 33].val |= 2ULL;
 
     /* 5. Discontiguous PFN in middle of PMD 3 is rejected. */
-    g_ptes[3 * PAGES_PER_PMD + 5].val = ((g_base_pfn + 3 * PAGES_PER_PMD + 99) << 12) | 3ULL;
+    g_ptes[3 * PAGES_PER_PMD + 5].val = ((BASE_PFN + 3 * PAGES_PER_PMD + 99) << 12) | 3ULL;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) ==
            NV_RS_STATUS_INVALID_ADDRESS);
-    g_ptes[3 * PAGES_PER_PMD + 5].val = ((g_base_pfn + 3 * PAGES_PER_PMD + 5) << 12) | 3ULL;
+    g_ptes[3 * PAGES_PER_PMD + 5].val = ((BASE_PFN + 3 * PAGES_PER_PMD + 5) << 12) | 3ULL;
 
     /* 6. RAM PFN in middle of PMD 0 is rejected. */
-    g_ram_pfn = g_base_pfn + 42;
+    g_ram_pfn = BASE_PFN + 42;
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) ==
            NV_RS_STATUS_INVALID_ADDRESS);
     free(g_ptes);

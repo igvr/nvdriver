@@ -267,7 +267,8 @@ ccflags-y += -DNV_RS_HAVE_FOLLOW_PFN
 endif
 ifeq ($(shell grep -qsw 'follow_pte' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pte' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FOLLOW_PTE
-ifeq ($(shell grep -A1 'int follow_pte(' $(srctree)/include/linux/mm.h 2>/dev/null | grep -qw 'vm_area_struct' && echo y),y)
+# Bound the search to this declaration. The next one may be follow_pfn(vma, ...).
+ifeq ($(shell awk -v RS=';' '/int[[:space:]]+follow_pte[^[:alnum:]_]+struct[[:space:]]+vm_area_struct/ { print "y"; exit }' $(srctree)/include/linux/mm.h 2>/dev/null),y)
 ccflags-y += -DNV_RS_FOLLOW_PTE_ARG1_VMA
 endif
 endif

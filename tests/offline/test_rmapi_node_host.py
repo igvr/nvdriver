@@ -904,6 +904,7 @@ MOCK_HEADERS: dict[str, str] = {
             u16 device;
             u16 subsystem_vendor;
             u16 subsystem_device;
+            u16 acs_cap;
             u8 revision;
             u32 class;
             u32 irq;
@@ -917,11 +918,10 @@ MOCK_HEADERS: dict[str, str] = {
         #define PCI_STD_NUM_BARS 6
         #define PCI_COMMAND 0x04
         #define PCI_COMMAND_MEMORY 0x02
-        #define PCI_EXT_CAP_ID_ACS 0x0d
         #define PCI_ACS_CTRL 0x06
         #define PCI_ACS_RR 0x0004
         #define PCI_ACS_CR 0x0008
-        #define PCI_ACS_UF 0x0010
+        #define PCI_ACS_EC 0x0020
         #define PCI_EXP_TYPE_ROOT_PORT 0x4
         #define IORESOURCE_MEM 0x00000200UL
         #define IORESOURCE_UNSET 0x20000000UL

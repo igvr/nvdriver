@@ -4854,15 +4854,13 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
     &src[start..start + len]
 }
 
-fn ga10x_sysmem_arms(map: &str) -> [&str; 3] {
+fn ga10x_sysmem_arms(map: &str) -> [&str; 2] {
     let (_, system) = map.split_once("Backing::System {").unwrap();
-    let (system, pages) = system.split_once("Backing::UserPages {").unwrap();
-    let (pages, io) = pages.split_once("Backing::IoMemory {").unwrap();
-    [
-        system,
-        pages,
-        io.split_once("_ => return Ok(false)").unwrap().0,
-    ]
+    let (ram, io) = system.split_once("Backing::IoMemory {").unwrap();
+    let (patterns, _) = ram.split_once("=>").unwrap();
+    assert!(patterns.contains("| Backing::UserPages {"));
+    assert_eq!(patterns.matches("gpu_cacheable,").count(), 2);
+    [ram, io.split_once("_ => return Ok(false)").unwrap().0]
 }
 
 #[test]
@@ -4879,17 +4877,15 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     )));
     assert_eq!(prepare.matches("usable_on_gpu(&mem,").count(), 1);
     let map = fn_body(route, "map_dma_ga10x");
-    let [system, user_pages, io] = ga10x_sysmem_arms(map);
+    let [ram, io] = ga10x_sysmem_arms(map);
     assert_eq!(
-        io.matches("nv_rs_rmapi_os_dma_single_seg(g.gpu_id, token,")
+        io.matches("memory_os::dma_single_seg(g.gpu_id, token,")
             .count(),
         1
     );
-    assert!(!io.contains("nv_rs_rmapi_os_page_dma"));
-    for arm in [system, user_pages] {
-        assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
-    }
-    assert!(user_pages.contains("gpu_cacheable,"));
+    assert!(!io.contains("page_dma"));
+    let ram = ram.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(ram.contains("memory_os::nv_rs_rmapi_os_page_dma_batch( g.gpu_id, pages,"));
     let rmapi = include_str!("../../kernel/rmapi_node.rs");
     let lookup = fn_body(rmapi, "lookup_memory");
     let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
@@ -4925,14 +4921,12 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let map = fn_body(route, "map_dma_ga10x");
     let map_flat = flat(map);
     assert!(map_flat.contains("space, access_ro, .. } = *map;"));
-    let [system, pages, io] = ga10x_sysmem_arms(map);
-    assert!(flat(system).contains("|| shared || node.classes.rusd.is_buffer(mem.gpu, pages)"));
-    for arm in [system, pages] {
-        let arm = flat(arm);
-        let (before, writer) = arm.split_once("map4k_range_sysmem_flags_tracked(").unwrap();
-        assert!(before.contains("memory::dma_map_effective_read_only(&mem, read_only, access_ro)"));
-        assert!(writer.contains("dmas, kind, eff_ro, volatile,"));
-    }
+    let [ram, io] = ga10x_sysmem_arms(map);
+    let ram = flat(ram);
+    let (before, writer) = ram.split_once("map4k_range_sysmem_flags_tracked(").unwrap();
+    assert!(before.contains("memory::dma_map_effective_read_only(&mem, read_only, access_ro)"));
+    assert!(before.contains("|| matches!(mem.backing, Backing::System { shared, .. } if shared || node.classes.rusd.is_buffer(mem.gpu, pages))"));
+    assert!(writer.contains("dmas, kind, eff_ro, volatile,"));
     let io_flat = flat(io);
     let (io_before, io_writer) = io_flat
         .split_once("map4k_range_sysmem_contig_flags_tracked(")

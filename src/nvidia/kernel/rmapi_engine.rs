@@ -6,6 +6,7 @@
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
+use crate::rmapi_node::memory_os;
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
@@ -142,14 +143,6 @@ unsafe extern "C" {
         cfg2: u32,
         cfg6: u32,
     ) -> i32;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_dma_single_seg(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dma_base_out: *mut u64,
-    ) -> u32;
     fn nv_rs_nvlink_link_log(
         gpu_a: u32,
         link_a: u32,
@@ -5610,55 +5603,41 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        // Contiguous DMA spans need only their base address, avoiding per-page lookup and allocation.
-        let mut dma_base = 0u64;
-        // SAFETY: The caller holds `nv_rs_rmapi_lock` and `dma_base` is writable for the call.
-        let seg_rc = unsafe {
-            nv_rs_rmapi_os_dma_single_seg(
-                self.gpu_id,
-                os_token,
-                start_page,
-                page_count,
-                &mut dma_base,
-            )
-        };
+        // A single extent needs neither an address array nor any further lookups.
         let mut dma_addrs = AutoKernelVec::<u64>::new();
-        let contig_dma_base = if seg_rc == 0 {
-            let Some(dma_end) = dma_base.checked_add(span) else {
-                return status::INVALID_ARGUMENT;
-            };
-            if (dma_base & 0xfff) != 0 || dma_end > nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
-                return status::INVALID_ARGUMENT;
-            }
-            Some(dma_base)
-        } else if seg_rc == status::NOT_SUPPORTED.0 {
-            // Resolve every page before the first PTE write so a failed lookup needs no rollback.
-            if !dma_addrs.0.reserve_total(pages_usize) {
-                return status::NO_MEMORY;
-            }
-            for k in 0..page_count {
-                let mut phys = 0u64;
-                // SAFETY: caller holds `nv_rs_rmapi_lock` and `phys` is writable for the call.
-                let rc = unsafe {
-                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + k, &mut phys)
+        let probe = memory_os::dma_single_seg(self.gpu_id, os_token, start_page, page_count);
+        let contig_dma_base = match probe {
+            Ok(base) if memory_os::sysmem_dma_span_valid(base, span) => Some(base),
+            Ok(_) => return status::INVALID_ARGUMENT,
+            Err(status::NOT_SUPPORTED | status::NO_MEMORY) => {
+                // Resolve directly into the final buffer before the first PTE write.
+                // SAFETY: zero is a valid u64 and no element requires Drop.
+                let allocated = unsafe {
+                    dma_addrs.0.reallocate_zeroed_with(pages_usize, |_, out| Some(out.len()))
                 };
-                if rc != 0 {
-                    return if rc == status::NOT_SUPPORTED.0 || rc == status::NO_MEMORY.0 {
-                        NvStatus(rc)
-                    } else {
-                        status::INVALID_ADDRESS
-                    };
-                }
-                if (phys & 0xfff) != 0 || phys >= nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
-                    return status::INVALID_ARGUMENT;
-                }
-                if dma_addrs.0.push(phys).is_none() {
+                if !allocated {
                     return status::NO_MEMORY;
                 }
+                let mut page = start_page;
+                // Request at most one 2 MiB window per lookup, as for UVM.
+                for window in dma_addrs.0.as_mut_slice().chunks_mut(512) {
+                    let result = memory_os::fetch_window_dmas(page, window, &mut |first, out| {
+                        memory_os::page_dma_batch(self.gpu_id, os_token, first, out)
+                    });
+                    if let Err(st) = result {
+                        return match st {
+                            status::NOT_SUPPORTED | status::NO_MEMORY => st,
+                            _ => status::INVALID_ADDRESS,
+                        };
+                    }
+                    if window.iter().any(|&phys| !memory_os::sysmem_dma_span_valid(phys, 0x1000)) {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    page += window.len() as u64;
+                }
+                None
             }
-            None
-        } else {
-            return NvStatus(seg_rc);
+            Err(st) => return st,
         };
         self.map_ptes_in_pdb(
             pde3,
@@ -17225,6 +17204,8 @@ mod tests {
         fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
         fn nv_rs_test_gr_reset_calls() -> u32;
         fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        fn nv_rs_test_dma_fragmented(probe_status: u32, max_pages: u64);
+        fn nv_rs_test_dma_batch_calls() -> u32;
         fn fixture_clock_advance(ns: u64);
         fn fixture_clock_stop_host_time(stop: bool);
     }
@@ -19186,14 +19167,9 @@ mod tests {
             APERTURE_SYSMEM_COHERENT, APERTURE_VIDMEM, PAGE_2M, PAGE_4K, PAGE_64K, encode_v2_pte,
         };
 
+        let _dma = crate::uvm_node::tests::TestPageDmaBatchGuard::enable();
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
-        let mut engine = LiveEngine::new();
-        engine.active = true;
-        engine.pci = mock.pci();
-        engine.arch_mode = EngineArchMode::VoltaGv100;
-        engine.vram_floor = floor;
-        engine.vram_cursor = cursor;
+        let mut engine = v2_native_test_engine(&mock);
         let root = engine.ensure_rm_default_pdb().unwrap();
 
         let va = 0x2_0000_0000;
@@ -19234,13 +19210,7 @@ mod tests {
 
         let _dma = crate::uvm_node::tests::TestPageDmaBatchGuard::enable();
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
-        let mut engine = LiveEngine::new();
-        engine.active = true;
-        engine.pci = mock.pci();
-        engine.arch_mode = EngineArchMode::VoltaGv100;
-        engine.vram_floor = floor;
-        engine.vram_cursor = cursor;
+        let mut engine = v2_native_test_engine(&mock);
         let root = engine.ensure_rm_default_pdb().unwrap();
 
         let va = 0x2_0000_0000;
@@ -19263,6 +19233,8 @@ mod tests {
                 });
             }
         }
+        // SAFETY: this test owns the thread-local DMA fixture.
+        assert_eq!(unsafe { nv_rs_test_dma_batch_calls() }, 0);
         // Unaligned or out-of-range contiguous DMA base must fail closed before touching PTEs.
         assert_eq!(
             engine.map_sysmem_in_pdb_full(root, va, base + 0x80, 0, 1, 0, false, true, false),
@@ -19282,6 +19254,55 @@ mod tests {
             ),
             status::INVALID_ARGUMENT
         );
+        engine.clear_and_free();
+    }
+
+    #[test]
+    fn v2_engine_sysmem_batches_fragmented_pages_before_writing_ptes() {
+        use nv_rs_core::mmu::v2_map::{
+            APERTURE_SYSMEM_COHERENT, SYSMEM_PHYS_LIMIT, encode_v2_pte,
+        };
+        let _dma = crate::uvm_node::tests::TestPageDmaBatchGuard::enable();
+        let mock = MockPraminGuard::install();
+        let mut engine = v2_native_test_engine(&mock);
+        let root = engine.ensure_rm_default_pdb().unwrap();
+        let va = 0x2_0000_0000;
+        let base = 0x1_2340_0000;
+        let mut map = |probe: NvStatus, limit, token, pages, expected_calls| {
+            // SAFETY: this test owns the thread-local DMA fixture.
+            unsafe { nv_rs_test_dma_fragmented(probe.0, limit) };
+            let st = engine.map_sysmem_in_pdb_full(root, va, token, 3, pages, 0, true, true, false);
+            // SAFETY: the fixture is still live.
+            assert_eq!(unsafe { nv_rs_test_dma_batch_calls() }, expected_calls);
+            st
+        };
+
+        assert_eq!(map(status::NOT_SUPPORTED, 512, base, 512, 1), status::OK);
+        // A transient probe OOM still permits batches. Two halvings, four 128-page
+        // batches and one short tail must resolve the entire nonzero-offset range.
+        assert_eq!(map(status::NO_MEMORY, 128, base, 513, 7), status::OK);
+        let before = mock.with(|m| (m.vram.clone(), m.bus_flushes, m.tlb_flushes));
+        // Only the last page, in the second window, exceeds the representable range.
+        let bad = SYSMEM_PHYS_LIMIT - (3 + 512) * 0x2000;
+        assert_eq!(map(status::NOT_SUPPORTED, 512, bad, 513, 2), status::INVALID_ARGUMENT);
+        assert_eq!(map(status::NO_MEMORY, 0, base, 2, 2), status::NO_MEMORY);
+        assert_eq!(map(status::BUSY_RETRY, 512, base, 1, 0), status::BUSY_RETRY);
+        mock.with(|m| {
+            assert_eq!(m.vram, before.0);
+            assert_eq!((m.bus_flushes, m.tlb_flushes), (before.1, before.2));
+        });
+        assert!(!engine.last_map_touched_ptes && !engine.last_map_unconfirmed);
+
+        for (start, count) in [(0, 512), (512, 1)] {
+            let pt = engine.walk_v2_pte4k_checked(root, va + (start << 12)).unwrap().unwrap();
+            mock.with(|m| {
+                for i in 0..count {
+                    let phys = base + (3 + start + i) * 0x2000;
+                    let pte = encode_v2_pte(phys, APERTURE_SYSMEM_COHERENT, 0, true, true);
+                    assert_eq!(m.read64(pt + i * 8), pte);
+                }
+            });
+        }
         engine.clear_and_free();
     }
 

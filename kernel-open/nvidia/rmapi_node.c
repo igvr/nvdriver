@@ -1410,7 +1410,7 @@ struct nv_rs_io_mem_provider {
 
 /* A published import holds two references. The allocation drops its reference in
  * nv_rs_rmapi_alloc_destroy_io(). The other keeps the notifier and lease alive until
- * release_work removes the notifier and returns the lease. Each queued work item and
+ * release_work removes the notifier and returns the lease. Each queued revoke_work and
  * each concurrent revoker or retry holds a separate reference. */
 struct nv_rs_io_mem_owner {
     struct kref ref;
@@ -1426,9 +1426,7 @@ struct nv_rs_io_mem_owner {
     /* IoOwnerState starts at ACTIVATING. Serialize transitions with nv_rs_rmapi_alloc_lock. */
     u8 state;
     bool revoked;
-    bool lease_held;
     bool release_queued;
-    bool lifecycle_dropped;
     /* The pending list holds an AllocLedger reference until DMA teardown succeeds. */
     struct nv_rs_rmapi_alloc *retained_alloc;
     struct list_head provider_node;   /* on provider->owners until ops.release completes */
@@ -1494,53 +1492,32 @@ static void nv_rs_io_mem_owner_free(struct kref *kref)
     kfree(owner);
 }
 
-/* Detach the lease under the allocation lock. Keep the owner on the provider list
- * until release() returns so revoke() waits for the callback. An aborted import also
- * counts as activating until this point. */
-static void nv_rs_io_mem_release_lease_once(struct nv_rs_io_mem_owner *owner,
-                                            bool clear_activating)
+/* Each import reservation ends here, either on abort (published == NULL) or
+ * in the one release_work claimed by nv_rs_io_owner_take_release_work().
+ * Keep the reservation counted through both the callback and module_put so
+ * a successful drain also permits immediate provider module removal. */
+static void nv_rs_io_mem_finish_lease(struct nv_rs_io_mem_provider *prov,
+                                      struct nv_rs_io_mem_owner *published,
+                                      bool acquired)
 {
-    struct nv_rs_io_mem_provider *prov = NULL;
-    struct nv_rs_io_mem_provider_ops ops = { 0 };
-    void *priv = NULL;
-    bool had_lease = false;
+    if (acquired)
+        prov->ops.release(prov->priv);
+    if (prov->ops.owner)
+        module_put(prov->ops.owner);
 
     mutex_lock(&nv_rs_io_mem_provider_lock);
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    prov = owner->provider;
-    if (owner->lease_held && prov) {
-        owner->lease_held = false;
-        owner->provider = NULL;
-        had_lease = true;
-        ops = prov->ops;
-        priv = prov->priv;
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    mutex_unlock(&nv_rs_io_mem_provider_lock);
-
-    if (!had_lease)
-        return;
-
-    if (ops.release)
-        ops.release(priv);
-    /* Release the provider module reference before waking drain_wq so an
-     * immediate rmmod after revoke()/wait_drained() does not race module_put. */
-    if (ops.owner)
-        module_put(ops.owner);
-
-    mutex_lock(&nv_rs_io_mem_provider_lock);
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (!list_empty(&owner->provider_node))
-        list_del_init(&owner->provider_node);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (prov->leases > 0)
-        prov->leases--;
-    if (clear_activating && prov->activating > 0)
+    if (published) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        published->provider = NULL;
+        list_del_init(&published->provider_node);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    } else {
         prov->activating--;
-    if (prov->leases == 0 || prov->activating == 0)
+    }
+    prov->leases--;
+    if (prov->leases == 0 || (!published && prov->activating == 0))
         wake_up_all(&prov->drain_wq);
     mutex_unlock(&nv_rs_io_mem_provider_lock);
-
     kref_put(&prov->ref, nv_rs_io_mem_provider_free);
 }
 
@@ -1548,7 +1525,6 @@ static void nv_rs_io_mem_release_work_fn(struct work_struct *work)
 {
     struct nv_rs_io_mem_owner *owner =
         container_of(work, struct nv_rs_io_mem_owner, release_work);
-    bool drop_lifecycle = false;
 
 #if IS_ENABLED(CONFIG_MMU_NOTIFIER)
     /* Wait for in-flight invalidations before returning the provider lease. */
@@ -1561,45 +1537,28 @@ static void nv_rs_io_mem_release_work_fn(struct work_struct *work)
         }
     }
 #endif
-    nv_rs_io_mem_release_lease_once(owner, false);
-
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (!owner->lifecycle_dropped) {
-        owner->lifecycle_dropped = true;
-        drop_lifecycle = true;
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (drop_lifecycle)
-        kref_put(&owner->ref, nv_rs_io_mem_owner_free);
-    /* Drop the reference transferred to release_work. */
+    nv_rs_io_mem_finish_lease(owner->provider, owner, true);
     kref_put(&owner->ref, nv_rs_io_mem_owner_free);
 }
 
 /* Revocation and final put may both see DRAINED. Only the first queues release_work
- * and transfers a reference to it. */
+ * and transfers the existing notifier/lease reference to it. */
 static void nv_rs_io_mem_schedule_release(struct nv_rs_io_mem_owner *owner)
 {
     bool run_inline = false;
-    bool drop_ref = false;
 
     if (!owner)
         return;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     if (nv_rs_io_owner_take_release_work(&owner->state, &owner->release_queued)) {
-        kref_get(&owner->ref);
-        if (nv_rs_ext_release_wq) {
-            /* Queue under nv_rs_rmapi_alloc_lock so any concurrent revoke() observing
-             * release_queued == true is guaranteed flush_work() waits for release_work. */
-            if (!queue_work(nv_rs_ext_release_wq, &owner->release_work))
-                drop_ref = true;
-        } else {
+        /* Publish the queue entry before a concurrent revoker can see release_queued. */
+        if (nv_rs_ext_release_wq)
+            queue_work(nv_rs_ext_release_wq, &owner->release_work);
+        else
             run_inline = true;
-        }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (drop_ref)
-        kref_put(&owner->ref, nv_rs_io_mem_owner_free);
-    else if (run_inline)
+    if (run_inline)
         nv_rs_io_mem_release_work_fn(&owner->release_work);
 }
 
@@ -6620,7 +6579,7 @@ static int nv_rs_follow_pfn_span(struct vm_area_struct *vma, unsigned long addre
 
     /* follow_pfn() cannot verify the PTE write bit. Allow only read-only imports. */
     if (writable)
-        return -EACCES;
+        return -EOPNOTSUPP;
     rc = follow_pfn(vma, address, &pfn);
     if (rc)
         return rc;
@@ -6875,9 +6834,11 @@ int nv_rs_io_mem_provider_revoke(struct nv_rs_io_mem_provider *provider)
 
     while ((n = nv_rs_io_mem_provider_next_batch(provider, pass, NV_RS_IO_SCAN_DRAINED,
                                                  batch, ARRAY_SIZE(batch))) > 0) {
-        for (i = 0; i < n; i++) {
-            flush_work(&batch[i]->release_work);
+        /* schedule_release serializes claiming and queueing under the allocation
+         * lock. Queue the whole batch before waiting once for each callback. */
+        for (i = 0; i < n; i++)
             nv_rs_io_mem_schedule_release(batch[i]);
+        for (i = 0; i < n; i++) {
             flush_work(&batch[i]->release_work);
             kref_put(&batch[i]->ref, nv_rs_io_mem_owner_free);
         }
@@ -6959,13 +6920,17 @@ static u32 nv_rs_io_mem_walk_vma_locked(struct mm_struct *mm, unsigned long star
         for (i = 0; i < walk_count; ) {
             unsigned long pfn = 0;
             u64 span_pages = 0;
+            int rc;
 
             if (steps && (steps & 0xfff) == 0)
                 cond_resched();
             steps++;
-            if (nv_rs_follow_pfn_span(vma, start + (unsigned long)(i << PAGE_SHIFT),
-                                      walk_count - i, writable, i > 0, (u64)base_pfn + i,
-                                      &pfn, &span_pages) != 0 || !span_pages)
+            rc = nv_rs_follow_pfn_span(vma, start + (unsigned long)(i << PAGE_SHIFT),
+                                       walk_count - i, writable, i > 0, (u64)base_pfn + i,
+                                       &pfn, &span_pages);
+            if (rc == -EOPNOTSUPP)
+                return NV_RS_STATUS_NOT_SUPPORTED;
+            if (rc || !span_pages)
                 return NV_RS_STATUS_INVALID_ADDRESS;
             if (i == 0) {
                 if ((u64)pfn > (U64_MAX >> PAGE_SHIFT) ||
@@ -7302,7 +7267,7 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         struct nv_rs_io_mem_provider *prov = NULL, *cand;
         struct nv_rs_rmapi_alloc *alloc = NULL;
         struct nv_rs_io_mem_owner *owner = NULL;
-        bool same_file, published = false, found_prov = false;
+        bool same_file, published = false, found_prov = false, acquired = false;
         u32 abort_status = NV_RS_STATUS_INVALID_ADDRESS;
 
         /* Keep PCIe config reads outside nv_rs_io_mem_provider_lock and nv_rs_rmapi_alloc_lock. */
@@ -7334,15 +7299,14 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         /* Validate BAR decode and call the provider outside the mmap and provider locks. */
         if (!nv_rs_peer_pci_bar_active(prov->pdev, prov->bar, prov->bar_start, prov->bar_len) ||
             (prov->ops.acquire &&
-             prov->ops.acquire(prov->priv, base_phys - prov->bar_start, length, writable) != 0)) {
-            status = NV_RS_STATUS_INVALID_ADDRESS;
-            goto err_drop_provider_lease;
-        }
+             prov->ops.acquire(prov->priv, base_phys - prov->bar_start, length, writable) != 0))
+            goto err_abort_import;
+        acquired = true;
 
         owner = kzalloc(sizeof(*owner), GFP_KERNEL);
         if (!owner) {
-            status = NV_RS_STATUS_NO_MEMORY;
-            goto err_release_lease_direct;
+            abort_status = NV_RS_STATUS_NO_MEMORY;
+            goto err_abort_import;
         }
         /* Reserve one reference for the allocation and one for the notifier and lease. */
         kref_init(&owner->ref);
@@ -7353,7 +7317,6 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         owner->bar = prov->bar;
         owner->bar_start = prov->bar_start;
         owner->bar_len = prov->bar_len;
-        owner->lease_held = true;
         INIT_LIST_HEAD(&owner->provider_node);
         INIT_LIST_HEAD(&owner->pending_node);
         init_waitqueue_head(&owner->revoke_wq);
@@ -7362,9 +7325,8 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
 
         alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL_ACCOUNT);
         if (!alloc) {
-            kfree(owner);
-            status = NV_RS_STATUS_NO_MEMORY;
-            goto err_release_lease_direct;
+            abort_status = NV_RS_STATUS_NO_MEMORY;
+            goto err_abort_import;
         }
         alloc->count = count;
         alloc->user_pinned = true;
@@ -7378,9 +7340,8 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         owner->mm = mm;
         if (mmu_interval_notifier_insert(&owner->notifier, mm, start, (unsigned long)length,
                                          &nv_rs_io_mem_mni_ops) != 0) {
-            fput(io_file);
             abort_status = NV_RS_STATUS_NO_MEMORY;
-            goto err_cleanup_owner;
+            goto err_abort_import;
         }
         seq = mmu_interval_read_begin(&owner->notifier);
 
@@ -7410,9 +7371,9 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
                     owner->token = tok;
                     WRITE_ONCE(owner->notifier_registered, true);
                     list_add_tail(&owner->provider_node, &prov->owners);
+                    /* Successful publication excludes a waiting revoker and
+                     * leaves a live lease, so neither drain predicate can fire. */
                     prov->activating--;
-                    if (prov->activating == 0)
-                        wake_up_all(&prov->drain_wq);
                     published = true;
                 } else {
                     void *dropped = NULL;
@@ -7428,40 +7389,24 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             mutex_unlock(&nv_rs_io_mem_provider_lock);
         }
-        fput(io_file);
-
         if (!published) {
             /* Wait for any invalidation callback to return before freeing the unpublished owner. */
             mmu_interval_notifier_remove(&owner->notifier);
-            goto err_cleanup_owner;
+            goto err_abort_import;
         }
 
+        fput(io_file);
         *token_out = tok;
         return 0;
 
-    err_cleanup_owner:
-        mmdrop(owner->mm);
-        owner->mm = NULL;
-        nv_rs_io_mem_release_lease_once(owner, true);
+    err_abort_import:
+        if (owner && owner->mm)
+            mmdrop(owner->mm);
+        nv_rs_io_mem_finish_lease(prov, NULL, acquired);
         kvfree(alloc);
         kfree(owner);
-        return abort_status;
-
-    err_release_lease_direct:
-        if (prov->ops.release)
-            prov->ops.release(prov->priv);
-    err_drop_provider_lease:
-        mutex_lock(&nv_rs_io_mem_provider_lock);
-        prov->activating--;
-        prov->leases--;
-        if (prov->activating == 0 || prov->leases == 0)
-            wake_up_all(&prov->drain_wq);
-        mutex_unlock(&nv_rs_io_mem_provider_lock);
-        if (prov->ops.owner)
-            module_put(prov->ops.owner);
-        kref_put(&prov->ref, nv_rs_io_mem_provider_free);
         fput(io_file);
-        return status;
+        return abort_status;
     }
 #endif
 }
@@ -7493,34 +7438,31 @@ enum nv_rs_p2p_map_domain {
     NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE = 2,
 };
 
-/* Return 1 for upstream ACS redirection, 0 for no redirection and -1 if reading
- * the ACS control register failed. */
+/* Use the PCI core's cached capability offset and its P2PDMA redirect mask
+ * (drivers/pci/p2pdma.c). Read the control bits live. An all-ones response
+ * can mean the device disappeared even if the config read reported success. */
 static int nv_rs_pci_acs_redirects(struct pci_dev *dev)
 {
-    int pos;
     u16 ctrl = 0;
 
-    if (!dev || !pci_is_pcie(dev))
+    if (!dev->acs_cap)
         return 0;
-    pos = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_ACS);
-    if (!pos)
-        return 0;
-    if (pci_read_config_word(dev, pos + PCI_ACS_CTRL, &ctrl) != 0)
+    if (pci_read_config_word(dev, dev->acs_cap + PCI_ACS_CTRL, &ctrl) != 0 ||
+        ctrl == U16_MAX)
         return -1;
-    return (ctrl & (PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_UF)) ? 1 : 0;
+    return !!(ctrl & (PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_EC));
 }
 
 /* Route peer BAR DMA through either a direct switch bus address or the host bridge
  * (dma_map_resource()). Honors force_p2p and NVreg_GrdmaPciTopoCheckOverride (0 = warn
  * and allow unverified host-bridge paths as in dmabuf_p2p.c SD-45, 1 = allow silently,
- * 2 = refuse all). */
-static enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev *peer_pdev,
-                                                         struct pci_dev *gpu_pdev)
+ * 2 = refuse all). Keep this cold walk out of the cached DMA lookup's frame. */
+static noinline enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev *peer_pdev,
+                                                                  struct pci_dev *gpu_pdev)
 {
-    struct pci_dev *a_chain[16], *b_chain[16];
-    struct pci_dev *a, *b, *br, *common = NULL;
+    struct pci_dev *a, *b, *common, *other;
     unsigned int topo_override = nv_rs_dmabuf_topo_check_override();
-    int a_len = 0, b_len = 0, ai, bi, i, acs;
+    int side;
 
     if ((force_p2p & 0x11u) == 0)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
@@ -7547,58 +7489,39 @@ static enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev *peer_pd
 
     a = pci_physfn(peer_pdev);
     b = pci_physfn(gpu_pdev);
-    for (br = pci_upstream_bridge(a); br; br = pci_upstream_bridge(br)) {
-        if (a_len >= (int)ARRAY_SIZE(a_chain))
-            return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
-        a_chain[a_len++] = br;
-    }
-    for (br = pci_upstream_bridge(b); br; br = pci_upstream_bridge(br)) {
-        if (b_len >= (int)ARRAY_SIZE(b_chain))
-            return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
-        b_chain[b_len++] = br;
-    }
-    if (a_len == 0 || b_len == 0)
+    common = pci_upstream_bridge(a);
+    other = pci_upstream_bridge(b);
+    if (!common || !other)
         return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
 
-    ai = a_len - 1;
-    bi = b_len - 1;
-    while (ai >= 0 && bi >= 0 && a_chain[ai] == b_chain[bi]) {
-        common = a_chain[ai];
-        ai--;
-        bi--;
+    /* Switch chains at the root. Both walks then cover the same total depth
+     * and meet at the nearest common bridge, or at NULL for disjoint trees. */
+    while (common != other) {
+        common = common ? pci_upstream_bridge(common) : pci_upstream_bridge(b);
+        other = other ? pci_upstream_bridge(other) : pci_upstream_bridge(a);
     }
     if (!common)
         return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
+    if (pci_is_pcie(common) && pci_pcie_type(common) == PCI_EXP_TYPE_ROOT_PORT &&
+        (a->bus != b->bus || peer_pdev->is_virtfn || gpu_pdev->is_virtfn))
+        return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
 
-    {
-        struct pci_dev *checks[34];
-        int nchecks = 0;
+    /* Include both physical endpoints and the common bridge exactly once.
+     * Redirection above that bridge does not affect a direct transfer. */
+    for (side = 0; side < 2; side++) {
+        struct pci_dev *stop = side ? common : pci_upstream_bridge(common);
+        struct pci_dev *dev;
 
-        if (pci_is_pcie(common) && pci_pcie_type(common) == PCI_EXP_TYPE_ROOT_PORT) {
-            /* At a root port, consider a direct route only for physical functions on
-             * the same bus with no ACS redirection at either endpoint. */
-            if (a->bus != b->bus || peer_pdev->is_virtfn || gpu_pdev->is_virtfn)
-                return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
-            checks[nchecks++] = gpu_pdev;
-            checks[nchecks++] = peer_pdev;
-        } else {
-            for (i = 0; i <= ai; i++)
-                checks[nchecks++] = a_chain[i];
-            for (i = 0; i <= bi; i++)
-                checks[nchecks++] = b_chain[i];
-            if (peer_pdev->is_virtfn || gpu_pdev->is_virtfn ||
-                (a->bus == b->bus && PCI_SLOT(a->devfn) == PCI_SLOT(b->devfn))) {
-                checks[nchecks++] = b;
-                checks[nchecks++] = a;
-            }
-        }
-        for (i = 0; i < nchecks; i++) {
-            acs = nv_rs_pci_acs_redirects(checks[i]);
+        for (dev = side ? b : a; dev != stop; dev = pci_upstream_bridge(dev)) {
+            int acs = nv_rs_pci_acs_redirects(dev);
+
             if (acs < 0)
                 return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
             if (acs > 0)
                 return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
         }
+        if (a == b) /* Two virtual functions can have the same physical endpoint. */
+            break;
     }
     return NV_RS_P2P_DOMAIN_BUS_ADDR;
 }
@@ -12533,12 +12456,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dmas_out, false);
 }
 
-/* Asks for the one DMA segment behind pages `[start_page, start_page + count)`; the consumer is
- * map_external_sysmem_runs_with (uvm_node.rs). A page is PAGE_SIZE and an address belongs to a page's first byte.
+/* Native RM, GSP-RM and UVM query one DMA segment covering [start_page, start_page + count).
+ * The stride is 4 KiB for peer BAR imports even on 64 KiB hosts, PAGE_SIZE for ordinary pages.
  *
  * Returns:
  *   0                `*dma_base_out` is `start_page`'s address, page-aligned, and page `i` of the range is at
- *                    `*dma_base_out + (i << PAGE_SHIFT)`; `*dma_base_out + (count << PAGE_SHIFT)` fits in 64 bits.
+ *                    `*dma_base_out + i * stride`. The exclusive end fits in 64 bits.
  *                    A guard page (stock divergence SD-26) is not a page of the range; it only leaves page 0 4 KiB
  *                    behind the start of the segment, so the caller has to judge the alignment of this address.
  *   NOT_SUPPORTED    optional path declined, use nv_rs_rmapi_os_page_dma_batch: several segments (a guard page of its
@@ -12551,7 +12474,8 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
  *                    another GPU's imported pages, or a device that is going away. Final.
  *   INVALID_ADDRESS  the segment is not page-aligned or ends beyond 64 bits (nv_rs_rmapi_dma_span_base). Final: the
  *                    batched lookup reads the same record.
- * The caller falls back on NOT_SUPPORTED and NO_MEMORY and returns every other status.
+ * Native RM and UVM fall back to batched lookup on NOT_SUPPORTED and NO_MEMORY.
+ * GSP-RM requires a single segment for a peer BAR.
  *
  * `*dma_base_out` is written on success only. A failed call leaves no mapping, record, charge or device reference
  * behind that it created, except that a new scatterlist of several segments stays published when the call returns

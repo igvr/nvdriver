@@ -12,7 +12,7 @@
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_objects::{self as objs, rm_free_confirmed};
-use crate::rmapi_node::Node;
+use crate::rmapi_node::{memory_os, Node};
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -49,20 +49,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_reclaimable_pool_pages() -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
-    fn nv_rs_rmapi_os_page_dma_batch(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dmas_out: *mut u64,
-    ) -> u32;
-    fn nv_rs_rmapi_os_dma_single_seg(
-        gpu_id: u32,
-        token: u64,
-        start_page: u64,
-        count: u64,
-        dma_base_out: *mut u64,
-    ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_file_post_data(
         owner: u64,
@@ -7426,6 +7412,13 @@ fn map_dma_ga10x(
         access_ro,
         ..
     } = *map;
+    let dma_error = |rc| {
+        if rc == ST_BUSY_RETRY {
+            ST_BUSY_RETRY
+        } else {
+            ST_INVALID_STATE
+        }
+    };
     let pages_n = map_len >> 12;
     let mut mapped_pages = 0u64;
     let mut written_pages = 0u64;
@@ -7506,10 +7499,15 @@ fn map_dma_ga10x(
             };
             visit_res.map_err(|st| st.0)
         }
-        nv_rs_core::rmapi::memory::Backing::System {
+        Backing::System {
             pages,
             gpu_cacheable,
-            shared,
+            pte_kind,
+            ..
+        }
+        | Backing::UserPages {
+            pages,
+            gpu_cacheable,
             pte_kind,
             ..
         } => {
@@ -7527,28 +7525,28 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
-            // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
+            // Shared pages and the GPU's RUSD buffer (written by GSP-RM) map read-only.
             let eff_ro =
                 nv_rs_core::rmapi::memory::dma_map_effective_read_only(&mem, read_only, access_ro)
-                    || shared
-                    || node.classes.rusd.is_buffer(mem.gpu, pages);
+                    || matches!(mem.backing, Backing::System { shared, .. }
+                        if shared || node.classes.rusd.is_buffer(mem.gpu, pages));
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
             while mapped_pages < pages_n {
                 let n = (pages_n - mapped_pages).min(64);
                 let ptr = batch.as_mut_ptr().cast::<u64>();
+                // SAFETY: the batch holds at least n writable u64 entries.
                 let dma_rc = unsafe {
-                    nv_rs_rmapi_os_page_dma_batch(g.gpu_id, pages, start_pg + mapped_pages, n, ptr)
+                    memory_os::nv_rs_rmapi_os_page_dma_batch(
+                        g.gpu_id, pages, start_pg + mapped_pages, n, ptr,
+                    )
                 };
                 if dma_rc != 0 {
-                    r = Err(if dma_rc == ST_BUSY_RETRY {
-                        ST_BUSY_RETRY
-                    } else {
-                        ST_INVALID_STATE
-                    });
+                    r = Err(dma_error(dma_rc));
                     break;
                 }
+                // SAFETY: the successful call initialized all n entries.
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
                 if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
                     root,
@@ -7567,64 +7565,7 @@ fn map_dma_ga10x(
             }
             r
         }
-        nv_rs_core::rmapi::memory::Backing::UserPages {
-            pages,
-            gpu_cacheable,
-            pte_kind,
-            ..
-        } => {
-            let Ok((kind, read_only, volatile)) =
-                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
-                    true,
-                    flags,
-                    kind_override,
-                    true,
-                    gpu_cacheable,
-                    pte_kind,
-                    dma_pte_kind,
-                )
-            else {
-                return Err((ST_INVALID_ARGUMENT, 0, true));
-            };
-            let kind = gpu_pte_kind(g, kind);
-            let eff_ro =
-                nv_rs_core::rmapi::memory::dma_map_effective_read_only(&mem, read_only, access_ro);
-            let start_pg = aligned_off >> 12;
-            let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
-            let mut r = Ok(());
-            while mapped_pages < pages_n {
-                let n = (pages_n - mapped_pages).min(64);
-                let ptr = batch.as_mut_ptr().cast::<u64>();
-                let dma_rc = unsafe {
-                    nv_rs_rmapi_os_page_dma_batch(g.gpu_id, pages, start_pg + mapped_pages, n, ptr)
-                };
-                if dma_rc != 0 {
-                    r = Err(if dma_rc == ST_BUSY_RETRY {
-                        ST_BUSY_RETRY
-                    } else {
-                        ST_INVALID_STATE
-                    });
-                    break;
-                }
-                let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
-                if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
-                    root,
-                    va + (mapped_pages << 12),
-                    dmas,
-                    kind,
-                    eff_ro,
-                    volatile,
-                ) {
-                    written_pages = mapped_pages.saturating_add(partial);
-                    r = Err(ST_NO_MEMORY);
-                    break;
-                }
-                mapped_pages += n;
-                written_pages = mapped_pages;
-            }
-            r
-        }
-        nv_rs_core::rmapi::memory::Backing::IoMemory {
+        Backing::IoMemory {
             token, pte_kind, ..
         } => {
             let Ok((kind, read_only, _volatile)) =
@@ -7644,29 +7585,10 @@ fn map_dma_ga10x(
             let eff_ro =
                 nv_rs_core::rmapi::memory::dma_map_effective_read_only(&mem, read_only, access_ro);
             let start_pg = aligned_off >> 12;
-            let mut dma_base = 0u64;
-            // Peer I/O imports are one contiguous DMA extent; resolve the base once for this GPU.
-            // SAFETY: `dma_base` is a live local out-pointer; caller holds `nv_rs_rmapi_lock`.
-            let dma_rc = unsafe {
-                nv_rs_rmapi_os_dma_single_seg(g.gpu_id, token, start_pg, pages_n, &mut dma_base)
-            };
-            if dma_rc != 0 {
-                return Err((
-                    if dma_rc == ST_BUSY_RETRY {
-                        ST_BUSY_RETRY
-                    } else {
-                        ST_INVALID_STATE
-                    },
-                    0,
-                    true,
-                ));
-            }
-            if (dma_base & 0xfff) != 0
-                || pages_n
-                    .checked_mul(0x1000)
-                    .and_then(|span| dma_base.checked_add(span))
-                    .is_none_or(|dma_end| dma_end > nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT)
-            {
+            // Peer I/O imports always have one contiguous DMA extent.
+            let dma_base = memory_os::dma_single_seg(g.gpu_id, token, start_pg, pages_n)
+                .map_err(|st| (dma_error(st.0), 0, true))?;
+            if !memory_os::sysmem_dma_span_valid(dma_base, pages_n << 12) {
                 return Err((ST_INVALID_STATE, 0, true));
             }
             // Map peer PCIe BARs uncached (VOL = 1) directly as 2 MiB / 64 KiB / 4 KiB PTEs.
@@ -32514,12 +32436,12 @@ mod tests {
                     client: CLIENT,
                     handle: DMA,
                     gpu: GPU,
-                    size: 0x4000,
+                    size: 0x6000,
                     backing: Backing::Virtual {
                         space: VAS,
                         range: Some(Extent {
                             base: VA,
-                            last: VA + 0x3fff,
+                            last: VA + 0x5fff,
                         }),
                         pte_kind: 0,
                         page_size: 0x1000,
@@ -32531,9 +32453,19 @@ mod tests {
                 })
                 .unwrap();
 
-            // CPU writes are allowed and NVOS46 requests read-write access. Only the
-            // descriptor's device protection should change bit 6. Request cached I/O
+            // NVOS46 requests read-write access. Check descriptor protection and the
+            // independent shared-page rule, including replay. Request cached I/O
             // explicitly so the test also detects a lost uncached override.
+            let system = |shared| Backing::System {
+                pages: TOKEN,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared,
+                pte_kind: 0,
+                spilled: false,
+            };
             let ram = Backing::UserPages {
                 lock: 1,
                 pages: TOKEN,
@@ -32547,11 +32479,13 @@ mod tests {
                 writable: true,
                 pte_kind: 0,
             };
-            for (i, (backing, flags, ro)) in [
-                (ram, 0, false),
-                (ram, 0, true),
-                (io, 1 << 17, false),
-                (io, 1 << 17, true),
+            for (i, (backing, flags, device_read_only, ro)) in [
+                (ram, 0, false, false),
+                (ram, 0, true, true),
+                (io, 1 << 17, false, false),
+                (io, 1 << 17, true, true),
+                (system(false), 0, false, false),
+                (system(true), 0, false, true),
             ]
             .into_iter()
             .enumerate()
@@ -32565,7 +32499,7 @@ mod tests {
                     size: 0x2000,
                     backing,
                     p2p: 0,
-                    device_read_only: ro,
+                    device_read_only,
                     duped: false,
                 };
                 node.classes.memory.insert(mem).unwrap();

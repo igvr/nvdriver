@@ -313,6 +313,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
 #define NV_RS_HAVE_FOLLOW_PFNMAP_START
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
@@ -444,3 +445,7 @@ int main(void)
     return 0;
 }
 """
+
+
+if __name__ == "__main__":
+    unittest.main()

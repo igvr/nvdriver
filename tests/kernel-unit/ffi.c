@@ -2213,26 +2213,47 @@ UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
 static _Thread_local bool test_page_dma_batch;
-void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
+static _Thread_local u32 test_dma_probe_status, test_dma_batch_calls;
+static _Thread_local u64 test_dma_batch_limit;
+
+void nv_rs_test_dma_fragmented(u32 probe_status, u64 max_pages)
+{
+    test_dma_probe_status = probe_status;
+    test_dma_batch_limit = max_pages;
+    test_dma_batch_calls = 0;
+}
+
+void nv_rs_test_page_dma_batch(bool on)
+{
+    test_page_dma_batch = on;
+    nv_rs_test_dma_fragmented(0, UINT64_MAX);
+}
+
+u32 nv_rs_test_dma_batch_calls(void) { return test_dma_batch_calls; }
+
 u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
 {
     if (!test_page_dma_batch) {
         fputs("unexpected kernel call: nv_rs_rmapi_os_page_dma_batch\n", stderr);
         abort();
     }
+    test_dma_batch_calls++;
+    if (count > test_dma_batch_limit)
+        return 0x51; /* NV_ERR_NO_MEMORY from a bounded lookup */
+    /* Leave a gap after every page for fragmented mappings. */
     for (u64 i = 0; i < count; i++)
-        out[i] = token + (start + i) * 0x1000;
+        out[i] = token + (start + i) * (test_dma_probe_status ? 0x2000 : 0x1000);
     return 0;
 }
-/* The same contiguous addresses as the batch above, in one answer.
- * Without the batch switch enabled, return NOT_SUPPORTED so callers fall back
- * to their per-page lookup path. */
-u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+
+u32 nv_rs_rmapi_os_dma_single_seg(u32, u64 token, u64 start, u64, u64 *base)
 {
-    (void)count;
     if (!test_page_dma_batch)
         return 0x56;
-    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
+    if (test_dma_probe_status)
+        return test_dma_probe_status;
+    *base = token + start * 0x1000;
+    return 0;
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_structs, u64, void **, u32 *)

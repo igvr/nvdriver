@@ -24970,8 +24970,7 @@ mod pr10_tests {
         f.free(IO_SPACE);
     }
 
-    #[test]
-    fn peer_io_indexed_revoke_handles_overflow_batch_and_unrelated_maps() {
+    fn peer_io_mappings(count: u64, interleave: bool) -> IoFixture {
         let mut f = IoFixture::new();
         let pdb = f
             .node
@@ -25011,14 +25010,13 @@ mod pr10_tests {
         assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
         assert!(f.revoke(IO_A), "empty IO index short-circuits cleanly");
 
-        // Record 12 mappings (> 8 batch cap) for IO_A to exercise the overflow cursor loop.
-        let io_backing = Backing::IoMemory {
-            token: IO_A,
-            phys: 0x8100_0000,
-            writable: true,
-            pte_kind: 0,
-        };
-        for i in 0..12u64 {
+        for i in 0..count {
+            let io_backing = Backing::IoMemory {
+                token: if interleave && i % 2 == 1 { IO_B } else { IO_A },
+                phys: 0x8100_0000 + i * 0x1000,
+                writable: true,
+                pte_kind: 0,
+            };
             f.node
                 .classes
                 .record_dma_map(DmaMapRecord {
@@ -25042,15 +25040,68 @@ mod pr10_tests {
                 })
                 .unwrap();
         }
-        assert_eq!(f.node.classes.dma_maps_io_live_count(), 12);
-        f.eng.fail_unmap = true;
-        assert!(!f.revoke(IO_A));
-        assert!(f.revoke(IO_B), "unrelated IO token sees 0 matches");
-        f.eng.fail_unmap = false;
-        assert!(f.retry(f.gpu));
-        assert!(f.retry(f.gpu));
-        assert_eq!(f.node.classes.dma_maps_live_count(), 512);
-        assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
+        f
+    }
+
+    #[test]
+    fn peer_io_revoke_keeps_slot_order_across_relink_and_skips_unrelated_maps() {
+        for (count, interleave) in [(12, false), (8, true), (65, true)] {
+            let mut f = peer_io_mappings(count, interleave);
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), count as usize);
+            f.eng.fail_unmap = true;
+            assert!(!f.revoke(IO_A));
+            // The sparse case with more than eight matches must remain exact
+            // when no scratch storage can be allocated during teardown.
+            assert!(!crate::rmapi::slab::without_growth(|| f.retry(f.gpu)));
+            f.eng.fail_unmap = false;
+            assert!(f.retry(f.gpu));
+            assert!(f.retry(f.gpu));
+            let (own, other): (std::vec::Vec<_>, std::vec::Vec<_>) =
+                (0..count).partition(|i| !interleave || i % 2 == 0);
+            let addresses = |idx: &u64| 0x3_0000_0000 + idx * 0x1000;
+            assert!(f
+                .eng
+                .unmaps
+                .iter()
+                .map(|m| m.2)
+                .eq(own.iter().map(addresses)));
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), other.len());
+            assert!(crate::rmapi::slab::without_growth(|| f.revoke(IO_B)));
+            assert!(f
+                .eng
+                .unmaps
+                .iter()
+                .skip(own.len())
+                .map(|m| m.2)
+                .eq(other.iter().map(addresses)));
+            assert_eq!(f.node.classes.dma_maps_live_count(), 512);
+            assert_eq!(f.node.classes.dma_maps_io_live_count(), 0);
+        }
+    }
+
+    /// Time a retained token against a mock engine. Exclude fixture setup and
+    /// the initial transition to pending cleanup from the timed retries.
+    #[test]
+    #[ignore = "timing: cargo test --release -p nv-rs-core peer_io_retry_cost -- --ignored --nocapture"]
+    fn peer_io_retry_cost() {
+        for n in [1u64, 8, 32, 128, 512, 2048] {
+            let mut f = peer_io_mappings(n, false);
+            f.eng.fail_unmap = true;
+            assert!(!f.revoke(IO_A));
+            let mut runs = [0; 11];
+            let iters = 32768 / n;
+            for sample in &mut runs {
+                let start = std::time::Instant::now();
+                for _ in 0..iters {
+                    assert!(!f.retry(f.gpu));
+                }
+                *sample = start.elapsed().as_nanos() / u128::from(iters);
+            }
+            runs.sort_unstable();
+            std::println!("{n} maps: {} ns/retry", runs[runs.len() / 2]);
+            f.eng.fail_unmap = false;
+            assert!(f.retry(f.gpu));
+        }
     }
 
     /// P0-3: the cached per-space native root is released only when the last alias of its VA

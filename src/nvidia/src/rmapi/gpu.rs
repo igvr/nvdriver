@@ -15802,67 +15802,76 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if self.classes.dma_maps_io_live == 0 && self.classes.dma_maps_no_backing_live == 0 {
             return;
         }
+        let mut range = 0..self.classes.dma_maps.len();
         if token != 0
             && self.classes.dma_maps_no_backing_live == 0
             && self.classes.dma_maps_by_io_token.is_active()
         {
+            // A failed unmap can relink the current slot at the head. Snapshot the
+            // matches before visiting them, in the same slot order as the slab scan.
+            // Repeatedly selecting the next eight made a retained token quadratic.
             let (k0, k1) = io_token_key(token);
-            let mut min_idx = 0usize;
-            loop {
-                // Keep the lowest 8 indices >= `min_idx` sorted so bucket scans advance
-                // monotonically without heap allocation.
-                let mut batch = [0usize; 8];
-                let mut count = 0usize;
-                let mut overflow = false;
-                self.classes.dma_maps_by_io_token.find(k0, k1, |idx| {
-                    if idx >= min_idx
-                        && let Some(rec) = self.classes.dma_maps[idx]
-                        && self.dma_map_matches_io_token(rec, token)
-                    {
-                        if count < batch.len() {
-                            let mut pos = count;
-                            while pos > 0 && batch[pos - 1] > idx {
-                                batch[pos] = batch[pos - 1];
-                                pos -= 1;
-                            }
-                            batch[pos] = idx;
-                            count += 1;
-                        } else {
-                            overflow = true;
-                            if idx < batch[batch.len() - 1] {
-                                let mut pos = batch.len() - 1;
-                                while pos > 0 && batch[pos - 1] > idx {
-                                    batch[pos] = batch[pos - 1];
-                                    pos -= 1;
-                                }
-                                batch[pos] = idx;
-                            }
+            let matches = |idx: usize| {
+                self.classes.dma_maps[idx]
+                    .is_some_and(|rec| self.dma_map_matches_io_token(rec, token))
+            };
+            let index = &self.classes.dma_maps_by_io_token;
+            if self.classes.dma_maps_io_live == 1 {
+                if let Some(idx) = index.find(k0, k1, matches)
+                    && let Some(rec) = self.classes.dma_maps[idx]
+                {
+                    visit(self, idx, rec);
+                }
+                return;
+            }
+            let mut inline = [0usize; 8];
+            let mut count = 0;
+            let mut first = usize::MAX;
+            let mut last = 0;
+            index.find(k0, k1, |idx| {
+                if matches(idx) {
+                    if count < inline.len() {
+                        inline[count] = idx;
+                    }
+                    count += 1;
+                    first = first.min(idx);
+                    last = last.max(idx);
+                }
+                false
+            });
+            if count == 0 {
+                return;
+            }
+            range = first..last + 1;
+            // A dense run is already sorted. Sparse matches usually fit on the
+            // stack. If scratch space runs out, the bounded scan is still exact.
+            if range.len() > count {
+                let mut spill = DynVec::<usize, A>::new();
+                let slots = if count <= inline.len() {
+                    &mut inline[..count]
+                } else {
+                    if spill.reserve_total(count) {
+                        index.find(k0, k1, |idx| matches(idx) && !spill.try_push(idx));
+                    }
+                    spill.as_mut_slice()
+                };
+                if slots.len() == count {
+                    memory::heapsort_by_key(slots, |&idx| idx);
+                    for &idx in slots.iter() {
+                        if let Some(rec) = self.classes.dma_maps[idx] {
+                            visit(self, idx, rec);
                         }
                     }
-                    false
-                });
-                for &idx in &batch[..count] {
-                    if let Some(rec) = self.classes.dma_maps[idx]
-                        && self.dma_map_matches_io_token(rec, token)
-                    {
-                        visit(self, idx, rec);
-                    }
-                }
-                if !overflow || count == 0 {
                     return;
                 }
-                min_idx = batch[count - 1] + 1;
             }
         }
-        let dtotal = self.classes.dma_maps.len();
-        for idx in 0..dtotal {
-            let Some(rec) = self.classes.dma_maps[idx] else {
-                continue;
-            };
-            if !self.dma_map_matches_io_token(rec, token) {
-                continue;
+        for idx in range {
+            if let Some(rec) = self.classes.dma_maps[idx]
+                && self.dma_map_matches_io_token(rec, token)
+            {
+                visit(self, idx, rec);
             }
-            visit(self, idx, rec);
         }
     }
 

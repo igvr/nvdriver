@@ -372,7 +372,6 @@ enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
 #define IS_ENABLED(config) (config)
 #define CONFIG_PCI_P2PDMA 1
 #define PCI_EXP_TYPE_ROOT_PORT 4
-#define PCI_SLOT(devfn) ((devfn) >> 3)
 #define pci_is_pcie(p) ((p)->dev.is_pci)
 #define pci_pcie_type(p) ((p)->type)
 #define pci_physfn(p) (p)
@@ -1851,9 +1850,9 @@ int main(void)
     life_alloc.contiguous = false;
 
     /* 4k. A probe that runs out of memory (map charge, map allocation or registry insert) returns `NO_MEMORY` and
-     *     leaves no mapping, record, charge or device reference behind. The batched lookups UVM falls back to
-     *     (`fetch_window_dmas`, uvm_node.rs) then map the range: at once when only the probe failed, in halves when
-     *     the first window fails too. */
+     *     leaves no mapping, record, charge or device reference behind. UVM and native RM use batched lookups
+     *     (`fetch_window_dmas`, rmapi_memory.rs) to map the range in one call when only the probe failed, or in
+     *     halves when the first window fails too. */
     static const struct { enum mock_oom_site site; int refunds; int unmaps; } oom_cases[] = {
         { OOM_CHARGE_MAP, 0, 0 },
         { OOM_MAP_ALLOC,  1, 0 },
@@ -2306,7 +2305,8 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             src_path.write_text(full_src, encoding="utf-8")
             cc = os.environ.get("CC", "cc")
             compile_proc = subprocess.run(
-                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Dnoinline=__attribute__((noinline))",
+                 *extra_cflags, str(src_path), "-o", str(bin_path)],
                 check=False, capture_output=True,
                 text=True,
             )
@@ -2350,13 +2350,13 @@ typedef uint32_t u32;
 #define X86_FEATURE_HYPERVISOR 31
 #define CONFIG_PCI_P2PDMA __P2PDMA__
 #define IS_ENABLED(x) (x)
-#define PCI_EXT_CAP_ID_ACS 0x0d
+#define U16_MAX UINT16_MAX
 #define PCI_ACS_CTRL 0x06
 #define PCI_ACS_RR 0x0004
 #define PCI_ACS_CR 0x0008
 #define PCI_ACS_UF 0x0010
+#define PCI_ACS_EC 0x0020
 #define PCI_EXP_TYPE_ROOT_PORT 0x4
-#define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 enum nv_rs_p2p_map_domain {
     NV_RS_P2P_DOMAIN_NOT_SUPPORTED = 0,
     NV_RS_P2P_DOMAIN_BUS_ADDR,
@@ -2368,12 +2368,14 @@ struct pci_dev {
     struct device dev;
     struct pci_bus *bus;
     struct pci_dev *upstream;
+    struct pci_dev *physfn;
     unsigned int devfn;
     bool is_virtfn;
     bool is_pcie;
     int pcie_type;
-    int acs_pos;
-    u16 acs_ctrl;
+    u16 acs_cap, acs_ctrl;
+    int acs_reads;
+    bool read_error;
 };
 static unsigned int force_p2p = 0x11;
 static unsigned int g_topo_override = 0;
@@ -2388,15 +2390,15 @@ static int pci_p2pdma_distance(struct pci_dev *a, struct device *b, bool v) {
 static const char *dev_name(const struct device *d) { return d && d->name ? d->name : "dev"; }
 #define dev_warn_ratelimited(d, fmt, ...) do { (void)(d); g_warn_count++; } while (0)
 static int pci_domain_nr(struct pci_bus *b) { return b ? b->domain : 0; }
-static struct pci_dev *pci_physfn(struct pci_dev *d) { return d; }
+static struct pci_dev *pci_physfn(struct pci_dev *d) { return d->is_virtfn ? d->physfn : d; }
 static struct pci_dev *pci_upstream_bridge(struct pci_dev *d) { return d ? d->upstream : NULL; }
 static bool pci_is_pcie(struct pci_dev *d) { return d && d->is_pcie; }
 static int pci_pcie_type(struct pci_dev *d) { return d ? d->pcie_type : 0; }
-static int pci_find_ext_capability(struct pci_dev *d, int cap) {
-    (void)cap; return d ? d->acs_pos : 0;
-}
 static int pci_read_config_word(struct pci_dev *d, int pos, u16 *val) {
-    (void)pos; *val = d ? d->acs_ctrl : 0; return 0;
+    assert(d && d->acs_cap && pos == d->acs_cap + PCI_ACS_CTRL);
+    ++d->acs_reads;
+    *val = d->acs_ctrl;
+    return d->read_error ? -1 : 0;
 }
 """ + extracted + r"""
 int main(void) {
@@ -2438,7 +2440,70 @@ int main(void) {
     assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_BUS_ADDR);
     assert(g_warn_count == 0);
 
-    /* 5. force_p2p=0 still refuses regardless of override. */
+    /* Unequal-depth branches. Check both endpoints, the downstream port and the
+     * common switch once each. ACS on the root above it is off-path. */
+    struct pci_dev root = { .is_pcie = true, .pcie_type = PCI_EXP_TYPE_ROOT_PORT,
+                            .acs_cap = 0x100, .acs_ctrl = PCI_ACS_RR };
+    struct pci_dev port = { .is_pcie = true, .upstream = &sw, .acs_cap = 0x140 };
+    gpu.upstream = &port;
+    sw.upstream = &root;
+    sw.acs_cap = 0x180;
+    nvme_sock1.is_pcie = gpu.is_pcie = true;
+    nvme_sock1.acs_cap = gpu.acs_cap = 0x1c0;
+    port.acs_ctrl = PCI_ACS_UF; /* Upstream Forwarding alone does not force a host route. */
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_BUS_ADDR);
+    assert(!root.acs_reads && sw.acs_reads == 1 && port.acs_reads == 1 &&
+           gpu.acs_reads == 1 && nvme_sock1.acs_reads == 1);
+    struct pci_dev *path[] = { &nvme_sock1, &sw, &port, &gpu };
+    for (unsigned int i = 0; i < ARRAY_SIZE(path); i++) {
+        struct pci_dev *hop = path[i];
+        hop->acs_ctrl = PCI_ACS_EC;
+        assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+        hop->acs_ctrl = PCI_ACS_CR;
+        assert(nv_rs_io_mem_p2p_domain(&gpu, &nvme_sock1) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+        hop->acs_ctrl = PCI_ACS_RR;
+        assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+        hop->acs_ctrl = U16_MAX;
+        assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
+        hop->acs_ctrl = 0;
+        hop->read_error = true;
+        assert(nv_rs_io_mem_p2p_domain(&gpu, &nvme_sock1) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
+        hop->read_error = false;
+    }
+
+    /* Two VFs behind a switch share a single PF capability. */
+    struct pci_dev vf = { .bus = &dom0, .is_virtfn = true, .physfn = &gpu };
+    struct pci_dev vf2 = vf;
+    gpu.acs_reads = 0;
+    assert(nv_rs_io_mem_p2p_domain(&vf, &vf2) == NV_RS_P2P_DOMAIN_BUS_ADDR);
+    assert(gpu.acs_reads == 1);
+
+    /* The root port is on-path here. Only physical functions on one bus
+     * with ACS redirection clear can use a direct address. */
+    gpu.upstream = nvme_sock1.upstream = &root;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    root.acs_ctrl = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_BUS_ADDR);
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &vf) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    struct pci_bus other_bus = { .domain = 0 };
+    gpu.bus = &other_bus;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+
+    /* Longer paths have no fixed depth limit. Disjoint paths in the same domain
+     * must still terminate and go through the host bridge. */
+    struct pci_dev chain[18] = {0};
+    gpu.upstream = &sw;
+    for (unsigned int i = 0; i < ARRAY_SIZE(chain); i++) {
+        chain[i].upstream = gpu.upstream;
+        gpu.upstream = &chain[i];
+    }
+    nvme_sock1.upstream = &sw;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_BUS_ADDR);
+    struct pci_dev other_root = { .is_pcie = true, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
+    nvme_sock1.upstream = &other_root;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+
+    /* force_p2p=0 still refuses regardless of override. */
     force_p2p = 0; g_topo_override = 1;
     assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
     return 0;

@@ -201,6 +201,20 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
@@ -211,6 +225,57 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_pages_wc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
+}
+
+/// Resolve one DMA extent. A failed optional probe can still permit smaller
+/// batched lookups (see `nv_rs_rmapi_os_dma_single_seg` in rmapi_node.c).
+pub(crate) fn dma_single_seg(
+    gpu: u32,
+    token: OsToken,
+    page: u64,
+    count: u64,
+) -> Result<u64, NvStatus> {
+    let mut base = 0u64;
+    // SAFETY: the C side serializes the lookup and writes only the live local on success.
+    match unsafe { nv_rs_rmapi_os_dma_single_seg(gpu, token, page, count, &mut base) } {
+        0 => Ok(base),
+        error => Err(NvStatus(error)),
+    }
+}
+
+/// Check the entire extent before the native or GSP MMU path encodes its addresses.
+pub(crate) fn sysmem_dma_span_valid(base: u64, bytes: u64) -> bool {
+    use nv_rs_core::mmu::v2_map::{PAGE_4K, SYSMEM_PHYS_LIMIT};
+    base.is_multiple_of(PAGE_4K) && base <= SYSMEM_PHYS_LIMIT && bytes <= SYSMEM_PHYS_LIMIT - base
+}
+
+pub(crate) fn page_dma_batch(gpu: u32, token: OsToken, page: u64, out: &mut [u64]) -> u32 {
+    // SAFETY: `out` provides the requested number of writable DMA addresses.
+    unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, token, page, out.len() as u64, out.as_mut_ptr()) }
+}
+
+/// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
+/// the batch size on `NO_MEMORY` (which `nv_rs_rmapi_os_page_dma_batch` returns if the
+/// per-call scan budget is exhausted on a 512-page batch) and propagating exact `NvStatus`.
+pub(crate) fn fetch_window_dmas(
+    start_page: u64,
+    out: &mut [u64],
+    fetch: &mut impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), NvStatus> {
+    let mut done = 0usize;
+    let mut chunk = out.len();
+    while done < out.len() {
+        let step = chunk.min(out.len() - done);
+        let rc = fetch(start_page + done as u64, &mut out[done..done + step]);
+        if rc == 0 {
+            done += step;
+        } else if rc == status::NO_MEMORY.0 && step > 1 {
+            chunk = (step / 2).max(1);
+        } else {
+            return Err(NvStatus(rc));
+        }
+    }
+    Ok(())
 }
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) sysmem write. A DMA unmap in flight neither refuses nor undoes it
