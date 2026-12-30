@@ -14,6 +14,7 @@ failed attempt behind `nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minima
 
 The lifecycle harness replaces `nv_rs_dma_addr_needs_sync` by a probe that counts its calls. A second harness compiles
 the production predicate and the sync checks over a model of the kernel's DMA layer.
+The peer cases exercise PCI route selection, I/O resource DMA registration, reuse and unwind.
 The width test compares the default DMA check used by UVM with a separate width lookup and negotiation.
 """
 
@@ -112,7 +113,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t dma_addr_t;
 
+#ifndef PAGE_SHIFT
 #define PAGE_SHIFT 12u
+#endif
 #define PAGE_SIZE  (1ULL << PAGE_SHIFT)
 #define PAGE_MASK  (~(PAGE_SIZE - 1ULL))
 #define U64_MAX    UINT64_MAX
@@ -210,6 +213,10 @@ struct device {
 struct pci_dev {
     struct device dev;
     bool untrusted;
+    bool is_virtfn;
+    int type, devfn, redirect;
+    int *bus;
+    struct pci_dev *upstream;
 };
 
 static inline bool dev_is_dma_coherent(struct device *dev)
@@ -245,6 +252,19 @@ static inline void put_device(struct device *dev)
     dev->refcnt--;
 }
 
+static inline struct pci_dev *pci_dev_get(struct pci_dev *pdev)
+{
+    if (pdev)
+        pdev->dev.refcnt++;
+    return pdev;
+}
+
+static inline void pci_dev_put(struct pci_dev *pdev)
+{
+    if (pdev)
+        put_device(&pdev->dev);
+}
+
 struct scatterlist {
     dma_addr_t dma_address;
     unsigned int dma_length;
@@ -266,6 +286,18 @@ static inline struct scatterlist *sg_next(struct scatterlist *sg)
 #define for_each_sgtable_dma_sg(sgt, sg, i) \
     for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->nents; (i)++, (sg)++)
 
+#ifndef unlikely
+#define unlikely(x) (x)
+#endif
+
+struct nv_rs_io_mem_provider { struct pci_dev *pdev; };
+struct nv_rs_io_mem_owner {
+    struct nv_rs_io_mem_provider *provider;
+    u64 phys, bytes, bar_start, bar_len;
+    int bar, state;
+    bool revoked;
+};
+
 struct nv_rs_rmapi_alloc {
     u64 token;
     u64 count;
@@ -275,6 +307,8 @@ struct nv_rs_rmapi_alloc {
     u64 *external_dma_addrs;
     bool user_pinned;
     bool contiguous;
+    bool writable;
+    struct nv_rs_io_mem_owner *io_owner;
     int refs; /* users besides the registry */
 };
 
@@ -292,6 +326,8 @@ struct nv_rs_rmapi_dma_map {
     u32 gpu_id;
     bool contiguous;
     bool user_pinned;
+    bool io_resource;
+    bool io_bus_direct;
     u64 charge;
     u64 reserved;
     u64 count;
@@ -323,6 +359,88 @@ struct nv_rs_rmapi_dma_map {
 
 HARNESS_MOCKS = r"""
 static struct mutex nv_rs_rmapi_alloc_lock = { 0 };
+
+/* The topology and the DMA API are simulated. The route decision, DMA
+ * address selection, record lifetime and subrange arithmetic are production. */
+typedef u64 phys_addr_t;
+typedef u64 pci_bus_addr_t;
+enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
+#define NV_RS_IO_STATE_ACTIVE 1
+#define NV_RS_STATUS_OPERATING_SYSTEM 0x59u
+#define DMA_BIT_MASK(n) (UINT64_MAX >> (64 - (n)))
+#define IS_ENABLED(config) (config)
+#define CONFIG_PCI_P2PDMA 1
+#define PCI_EXP_TYPE_ROOT_PORT 4
+#define PCI_SLOT(devfn) ((devfn) >> 3)
+#define pci_is_pcie(p) ((p)->dev.is_pci)
+#define pci_pcie_type(p) ((p)->type)
+#define pci_physfn(p) (p)
+#define pci_domain_nr(bus) (*(bus))
+#define pci_upstream_bridge(p) ((p)->upstream)
+static unsigned int force_p2p = 0x11;
+static int distance, resource_maps, resource_unmaps;
+static bool translating, resource_error;
+static u64 resource_addr;
+static int resource_dir;
+#define PEER_PHYS 0x180000000ULL
+#define PEER_BUS  0x280000000ULL
+#define PEER_IOVA 0x380000000ULL
+#define PEER_OFFSET (3 * PAGE_SIZE)
+#define PEER_SIZE (144 * 4096ULL) /* 9 host pages at 64 KiB */
+static int nv_rs_pci_acs_redirects(struct pci_dev *p) { return p->redirect; }
+static int pci_p2pdma_distance(struct pci_dev *p, struct device *dev, bool verbose)
+{
+    assert(p && dev && !verbose && !nv_rs_rmapi_alloc_lock.locked);
+    return distance;
+}
+static bool nv_rs_peer_pci_bar_active(struct pci_dev *p, int bar, u64 base, u64 length)
+{
+    assert(p && bar == 2 && base == PEER_PHYS && length == 256 * PAGE_SIZE);
+    assert(!nv_rs_rmapi_alloc_lock.locked);
+    return true;
+}
+static u64 pci_bus_address(struct pci_dev *p, int bar)
+{
+    assert(p && bar == 2 && !nv_rs_rmapi_alloc_lock.locked);
+    return PEER_BUS;
+}
+static bool nv_rs_dev_has_translating_iommu(struct device *dev)
+{
+    assert(dev && !nv_rs_rmapi_alloc_lock.locked);
+    return translating;
+}
+struct nv_rs_rmapi_gtt_mapping {
+    struct list_head node;
+    struct device *dev;
+};
+static struct list_head nv_rs_rmapi_gtt_mappings = {
+    &nv_rs_rmapi_gtt_mappings, &nv_rs_rmapi_gtt_mappings
+};
+static struct list_head nv_rs_rmapi_pending_unmap_list = {
+    &nv_rs_rmapi_pending_unmap_list, &nv_rs_rmapi_pending_unmap_list
+};
+
+static unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu) { assert(gpu == 7); return 40; }
+static dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys, size_t size,
+                                   int dir, unsigned long attrs)
+{
+    assert(!nv_rs_rmapi_alloc_lock.locked);
+    assert(nv_rs_rmapi_gtt_mappings.next != &nv_rs_rmapi_gtt_mappings);
+    assert(dev->refcnt > 1 && phys == PEER_PHYS + PEER_OFFSET && size == PEER_SIZE);
+    assert(dir == resource_dir && attrs == DMA_ATTR_SKIP_CPU_SYNC);
+    resource_maps++;
+    return resource_addr;
+}
+static void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                               int dir, unsigned long attrs)
+{
+    assert(!nv_rs_rmapi_alloc_lock.locked);
+    assert(nv_rs_rmapi_gtt_mappings.next != &nv_rs_rmapi_gtt_mappings ||
+           nv_rs_rmapi_pending_unmap_list.next != &nv_rs_rmapi_pending_unmap_list);
+    assert(dev->refcnt > 1 && addr == resource_addr && size == PEER_SIZE);
+    assert(dir == resource_dir && attrs == DMA_ATTR_SKIP_CPU_SYNC);
+    assert(++resource_unmaps <= resource_maps);
+}
 
 static u64 g_sync_probe_calls;
 static u64 g_bounce_pfn = U64_MAX;
@@ -523,12 +641,6 @@ static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool pinned)
         g_charged_token = 0;
 }
 
-static int nv_rs_rmapi_alloc_dma_dir(const struct nv_rs_rmapi_alloc *alloc)
-{
-    (void)alloc;
-    return 0;
-}
-
 /* What the production `nv_rs_rmapi_dma_map_whole` works on. */
 static int sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct page **pages, unsigned int count,
                                              unsigned int offset, unsigned long size,
@@ -578,12 +690,14 @@ static u32 nv_rs_dma_reg_insert(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_i
     return 0;
 }
 
-static void nv_rs_dma_reg_remove(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id,
+static struct nv_rs_rmapi_dma_map *nv_rs_dma_reg_remove(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id,
                                  struct device *dev)
 {
-    (void)alloc; (void)gpu_id; (void)dev;
+    struct nv_rs_rmapi_dma_map *dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     g_reg_remove_calls++;
-    g_reg_dm = NULL;
+    if (dm)
+        g_reg_dm = NULL;
+    return dm;
 }
 
 static void nv_rs_dma_reg_clear_needs_sync(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id,
@@ -607,9 +721,6 @@ static void __free_page(struct page *page)
 }
 
 /* What the production cleanup (`nv_rs_rmapi_dma_map_unmap_pending_unlock` and its callees) works on. */
-static struct list_head nv_rs_rmapi_pending_unmap_list = {
-    &nv_rs_rmapi_pending_unmap_list, &nv_rs_rmapi_pending_unmap_list
-};
 static u32 nv_rs_rmapi_total_pending_dma_unmaps;
 static bool nv_rs_rmapi_pending_unmap_had_busy;
 #define WARN_ON_ONCE(cond) assert(!(cond))
@@ -684,7 +795,7 @@ static dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t off
 static bool dma_mapping_error(struct device *dev, dma_addr_t addr)
 {
     (void)dev; (void)addr;
-    return false;
+    return resource_error;
 }
 
 static void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
@@ -1108,8 +1219,111 @@ static void check_discard(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
     dev->dma_need_sync = false;
 }
 
+static void check_peer_resource(void)
+{
+    int domain = 0;
+    struct pci_dev sw = { .dev.is_pci = true };
+    struct pci_dev downstream = { .upstream = &sw, .dev.is_pci = true };
+    struct pci_dev gpu = { .dev = { .refcnt = 1, .is_pci = true }, .bus = &domain,
+                           .upstream = &downstream, .devfn = 8 };
+    struct pci_dev peer = { .dev.is_pci = true, .bus = &domain, .upstream = &sw };
+    struct nv_rs_io_mem_provider provider = { .pdev = &peer };
+    struct nv_rs_io_mem_owner owner = {
+        .state = NV_RS_IO_STATE_ACTIVE, .provider = &provider, .bar = 2,
+        .bar_start = PEER_PHYS, .bar_len = P(256), .phys = PEER_PHYS + PEER_OFFSET, .bytes = PEER_SIZE,
+    };
+    const u64 token = 0x100000007ULL;
+    struct nv_rs_rmapi_alloc a = {
+        .io_owner = &owner, .token = token, .user_pinned = true, .count = 144, .contiguous = true,
+    };
+    for (int direct = 0; direct < 2; ++direct) {
+        for (int ro = 0; ro < 2; ++ro) {
+            reset_lifecycle(&gpu.dev, &a);
+            downstream.redirect = !direct;
+            translating = true;
+            resource_addr = PEER_IOVA;
+            resource_dir = ro ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
+            resource_maps = resource_unmaps = 0;
+            a.writable = true;
+            u64 base = CANARY, out[3] = {CANARY, CANARY, CANARY};
+            const u64 expected = direct ? PEER_BUS + PEER_OFFSET : PEER_IOVA;
+            assert(nv_rs_rmapi_os_page_dma_peek_batch(7, token, 0, 1, out) == NV_RS_STATUS_OBJECT_NOT_FOUND);
+            assert(out[0] == CANARY && !g_reg_dm && !resource_maps);
+            assert(nv_rs_rmapi_os_register_io_memory(7, token, !ro, &base) == 0);
+            assert(base == expected && g_reg_dm && g_reg_dm->count == 1);
+            assert(g_reg_dm->io_resource && g_reg_dm->io_bus_direct == direct);
+            assert(g_reg_dm->dir == resource_dir && g_reg_dm->map_bytes == PEER_SIZE);
+            assert(nv_rs_rmapi_os_dma_single_seg(7, token, 1, 143, &out[0]) == 0);
+            assert(out[0] == expected + 4096 && out[1] == CANARY);
+            assert(nv_rs_rmapi_os_page_dma_batch(7, token, 142, 2, out) == 0);
+            assert(out[0] == expected + PEER_SIZE - 8192 && out[1] == expected + PEER_SIZE - 4096 && out[2] == CANARY);
+            assert(nv_rs_rmapi_os_page_dma_peek_batch(7, token, 143, 1, out) == 0);
+            assert(out[0] == expected + PEER_SIZE - 4096);
+            assert(nv_rs_rmapi_os_page_dma(7, token, 143, &out[0]) == 0);
+            assert(out[0] == expected + PEER_SIZE - 4096);
+            assert(nv_rs_rmapi_os_dma_single_seg(7, token, 143, 2, &out[2]) == NV_RS_STATUS_INVALID_ARGUMENT);
+            assert(out[2] == CANARY && g_reg_insert_calls == 1 && gpu.dev.refcnt == 2);
+            assert(resource_maps == !direct && !resource_unmaps && !g_per_page_calls && !g_map_whole_calls);
+
+            /* A cached record cannot satisfy any lookup after invalidation. */
+            owner.revoked = true;
+            assert(nv_rs_rmapi_os_page_dma_peek_batch(7, token, 0, 1, &out[2]) == NV_RS_STATUS_INVALID_ADDRESS);
+            assert(nv_rs_rmapi_os_page_dma(7, token, 0, &out[2]) == NV_RS_STATUS_INVALID_ADDRESS);
+            assert(nv_rs_rmapi_os_dma_single_seg(7, token, 0, 144, &out[2]) == NV_RS_STATUS_INVALID_ADDRESS);
+            assert(out[2] == CANARY);
+            nv_rs_rmapi_os_unregister_io_memory(7, token);
+            nv_rs_rmapi_os_unregister_io_memory(7, token);
+            assert(!g_reg_dm && resource_unmaps == !direct && gpu.dev.refcnt == 1);
+            assert(nv_rs_rmapi_gtt_mappings.next == &nv_rs_rmapi_gtt_mappings);
+            assert(nv_rs_rmapi_pending_unmap_list.next == &nv_rs_rmapi_pending_unmap_list);
+            owner.revoked = false;
+        }
+    }
+    /* A read-only I/O import must refuse a writable DMA registration request. */
+    reset_lifecycle(&gpu.dev, &a);
+    a.writable = false;
+    {
+        u64 base = CANARY;
+        assert(nv_rs_rmapi_os_register_io_memory(7, token, true, &base) == NV_RS_STATUS_INVALID_ARGUMENT);
+        assert(base == 0 && !g_reg_dm && gpu.dev.refcnt == 1);
+    }
+
+    /* Errors before and after mapping. Each successful resource map has one
+     * matching unmap even if the driver cannot publish its DMA record. */
+    enum { OFF, NO_ROUTE, ACS_ERROR, DMA_ERROR, WRONG_BUS, MISALIGNED, TOO_HIGH, ALLOC, INSERT };
+    const u32 errors[] = {
+        NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_NOT_SUPPORTED,
+        NV_RS_STATUS_OPERATING_SYSTEM, NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_INVALID_ADDRESS,
+        NV_RS_STATUS_INVALID_ADDRESS, NV_RS_STATUS_NO_MEMORY, NV_RS_STATUS_NO_MEMORY,
+    };
+    for (int i = OFF; i <= INSERT; ++i) {
+        reset_lifecycle(&gpu.dev, &a);
+        a.writable = true;
+        force_p2p = i == OFF ? 0 : 0x11;
+        distance = i == NO_ROUTE ? -1 : 1;
+        downstream.redirect = i == ACS_ERROR ? -1 : 1;
+        resource_dir = DMA_BIDIRECTIONAL;
+        translating = i != WRONG_BUS;
+        resource_error = i == DMA_ERROR;
+        resource_addr = i == MISALIGNED ? PEER_IOVA + 1 :
+                        i == TOO_HIGH ? (1ULL << 40) - PAGE_SIZE : PEER_IOVA;
+        resource_maps = resource_unmaps = 0;
+        g_oom_site = i == ALLOC ? OOM_MAP_ALLOC : OOM_REG_INSERT;
+        g_oom_left = i == ALLOC || i == INSERT;
+        u64 base = CANARY;
+        assert(nv_rs_rmapi_os_register_io_memory(7, token, true, &base) == errors[i]);
+        assert(!base && !g_reg_dm && gpu.dev.refcnt == 1 && !nv_rs_rmapi_alloc_lock.locked);
+        assert(resource_maps == (i >= DMA_ERROR) && resource_unmaps == (i > DMA_ERROR));
+    }
+    reset_lifecycle(NULL, NULL);
+}
+
 int main(void)
 {
+    if (PAGE_SHIFT != 12) {
+        check_peer_resource();
+        return 0;
+    }
     struct pci_dev pdev;
     memset(&pdev, 0, sizeof(pdev));
     pdev.dev.coherent = true;
@@ -1659,6 +1873,7 @@ int main(void)
     check_refusal_cases(&pdev.dev, &life_alloc);
     check_contiguous_creation(&pdev.dev, &life_alloc);
     check_discard(&pdev.dev, &life_alloc);
+    check_peer_resource();
 
     reset_lifecycle(NULL, NULL);
     assert(pdev.dev.refcnt == 1);
@@ -1982,6 +2197,10 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_unmap_whole_discard",
         )
         static_fns = (
+            "nv_rs_rmapi_alloc_dma_dir",
+            "nv_rs_io_mem_p2p_domain",
+            "nv_rs_rmapi_io_dma_ensure_locked",
+            "nv_rs_rmapi_io_dma_read_4k",
             "nv_rs_rmapi_dma_sg_lead_bytes",
             "nv_rs_dma_sg_walk_start",
             "nv_rs_dma_sg_walk_next",
@@ -2000,13 +2219,18 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_os_page_dma_batch_impl",
         )
         public_fns = (
+            "nv_rs_rmapi_os_register_io_memory",
+            "nv_rs_rmapi_os_unregister_io_memory",
             "nv_rs_rmapi_os_page_dma",
             "nv_rs_rmapi_os_page_dma_peek_batch",
             "nv_rs_rmapi_os_page_dma_batch",
             "nv_rs_rmapi_os_dma_single_seg",
         )
+        domain = source.index("enum nv_rs_p2p_map_domain {")
+        gpu_pages = re.findall(r"^#define NV_RS_GPU_PAGE_.*$", source, re.M)
         extracted = "\n\n".join(
-            [*(extract_c_function(source, fn, static_only=True) for fn in cleanup_fns),
+            [*gpu_pages, source[domain:source.index("\n};", domain) + 3],
+             *(extract_c_function(source, fn, static_only=True) for fn in cleanup_fns),
              COUNT_CLEANUPS,
              *(extract_c_function(source, fn, static_only=True) for fn in static_fns),
              *(extract_c_function(source, fn, static_only=False) for fn in public_fns)]
@@ -2050,6 +2274,9 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
             run_proc = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True, timeout=10)
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+
+    def test_peer_offsets_remain_4k_on_64k_host(self) -> None:
+        self._run_lifecycle_harness(["-DPAGE_SHIFT=16u"])
 
     def test_with_dma_dev_need_sync(self) -> None:
         self._run_lifecycle_harness(["-DNV_RS_HAVE_DMA_DEV_NEED_SYNC=1"])

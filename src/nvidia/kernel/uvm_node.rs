@@ -6,6 +6,7 @@ use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
@@ -498,6 +499,16 @@ struct PendingOrphanClear {
     count: u16,
 }
 
+/// A peer BAR range that may still have GPU translations. Keep the range on its
+/// page tree because the VA space handle can be reused before the tree retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TreeIoMap {
+    token: u64,
+    base: u64,
+    length: u64,
+    unconfirmed: bool,
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -541,6 +552,8 @@ struct SysmemPageTree {
     /// External memory pins retained across a `PreUnmapFailed` VA-space teardown until
     /// [`Self::destroy`] confirms the tree is retired and invalidated.
     deferred_external_pins: KernelVec<u32>,
+    /// Includes ranges whose rollback has yet to be confirmed.
+    io_maps: KernelVec<TreeIoMap>,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
     /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
     unmapped: KernelVec<UnmappedPages>,
@@ -621,6 +634,7 @@ impl SysmemPageTree {
             reserved_pages: [const { KernelVec::new() }; 6],
             detached_tables: KernelVec::new(),
             deferred_external_pins: KernelVec::new(),
+            io_maps: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
@@ -1126,6 +1140,7 @@ impl SysmemPageTree {
             unsafe { rmapi_node::uvm_unpin_memory(pin) };
         }
         self.deferred_external_pins.clear_and_free();
+        self.clear_io_maps();
         let dev = self.dev;
         #[cfg(not(nv_rs_edu_guest))]
         if self.active && crate::gsp_route::route_trace() {
@@ -1336,6 +1351,253 @@ impl SysmemPageTree {
         self.semaphore_pools.as_mut_slice()[slot] = None;
         pool.tree_refs -= 1;
         Ok(())
+    }
+
+    /// Computes `(splits, overlaps)` against `[base, base + length)` in a single pass.
+    /// Each mapping that strictly contains the range needs a slot for its tail.
+    fn io_map_range_info(&self, base: u64, length: u64) -> (usize, bool) {
+        if self.io_maps.is_empty() || length == 0 {
+            return (0, false);
+        }
+        let Some(end) = base.checked_add(length) else {
+            return (0, false);
+        };
+        let mut splits = 0usize;
+        let mut overlaps = false;
+        for m in self.io_maps.iter() {
+            let m_end = m.base.saturating_add(m.length);
+            if m.base < end && m_end > base {
+                overlaps = true;
+                if m.base < base && m_end > end {
+                    splits = splits.saturating_add(1);
+                }
+            }
+        }
+        (splits, overlaps)
+    }
+
+    fn push_io_map(&mut self, entry: TreeIoMap) -> bool {
+        if self.io_maps.push(entry).is_some() {
+            IO_MAPS_LIVE_HINT.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retain_io_maps(&mut self, mut keep: impl FnMut(&TreeIoMap) -> bool) {
+        let before = self.io_maps.len();
+        self.io_maps.retain_unordered(|entry| keep(entry));
+        io_maps_hint_sub(before - self.io_maps.len());
+    }
+
+    fn drop_io_token(&mut self, token: u64) {
+        self.retain_io_maps(|entry| entry.token != token);
+    }
+
+    fn clear_io_maps(&mut self) {
+        let io_len = self.io_maps.len();
+        self.io_maps.clear_and_free();
+        io_maps_hint_sub(io_len);
+    }
+
+    /// Reserve slots for splits and rollback records before changing PTEs.
+    fn reserve_io_maps(&mut self, extra: usize) -> bool {
+        if extra == 0 {
+            return true;
+        }
+        let Some(need) = self.io_maps.len().checked_add(extra) else {
+            return false;
+        };
+        self.io_maps.reserve_total(need)
+    }
+
+    /// Remove `[base, base + length)` from every mapping. Reserve one slot per
+    /// split counted by [`Self::io_map_range_info`] before changing PTEs.
+    fn clip_io_maps(&mut self, base: u64, length: u64) {
+        if self.io_maps.is_empty() || length == 0 {
+            return;
+        }
+        let Some(end) = base.checked_add(length) else {
+            return;
+        };
+        let mut any_removed = false;
+        let len = self.io_maps.len();
+        for i in 0..len {
+            let m = self.io_maps.as_slice()[i];
+            let m_end = m.base.saturating_add(m.length);
+            if m.base >= end || m_end <= base {
+                continue;
+            }
+            if base <= m.base && end >= m_end {
+                self.io_maps.as_mut_slice()[i].length = 0;
+                any_removed = true;
+            } else if base <= m.base {
+                let slot = &mut self.io_maps.as_mut_slice()[i];
+                slot.base = end;
+                slot.length = m_end - end;
+            } else if end >= m_end {
+                self.io_maps.as_mut_slice()[i].length = base - m.base;
+            } else {
+                let tail = TreeIoMap {
+                    base: end,
+                    length: m_end - end,
+                    ..m
+                };
+                let pushed = self.push_io_map(tail);
+                debug_assert!(
+                    pushed,
+                    "TreeIoMap middle-split capacity must be pre-reserved before PTE mutation"
+                );
+                if pushed {
+                    self.io_maps.as_mut_slice()[i].length = base - m.base;
+                }
+            }
+        }
+        if any_removed {
+            self.retain_io_maps(|m| m.length != 0);
+        }
+    }
+
+    fn clip_io_maps_if_confirmed(&mut self, base: u64, length: u64, overlaps_io: bool) {
+        if overlaps_io && !self.is_quarantined() && !self.vid_lost {
+            self.clip_io_maps(base, length);
+        }
+    }
+
+    /// Only a confirmed mapping can replace earlier records for the same range.
+    #[cfg(test)]
+    fn record_io_map(&mut self, token: u64, base: u64, length: u64, unconfirmed: bool) {
+        self.record_io_map_with_overlap(token, base, length, unconfirmed, true);
+    }
+
+    fn record_io_map_with_overlap(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+        unconfirmed: bool,
+        may_overlap: bool,
+    ) {
+        if length == 0 {
+            return;
+        }
+        if !unconfirmed {
+            self.clip_io_maps_if_confirmed(base, length, may_overlap);
+        }
+        let pushed = self.push_io_map(TreeIoMap {
+            token,
+            base,
+            length,
+            unconfirmed,
+        });
+        debug_assert!(
+            pushed,
+            "TreeIoMap capacity must be pre-reserved before PTE mutation"
+        );
+    }
+
+    /// Whether the tree carries an earlier unconfirmed PTE clear, pending split/orphan restore,
+    /// or failed PDB detach that a fresh TLB flush alone cannot settle. Intentionally omits
+    /// `pdb_detached`: once the PDB is detached, clearing PTEs and completing a TLB flush still
+    /// confirms revocation on retry.
+    fn has_unconfirmed_pte_state(&self) -> bool {
+        self.never_maps_again()
+            || self.quarantine_unset_pending
+            || self.pending_big_restore.is_some()
+            || self.pending_orphan_clear.is_some()
+    }
+
+    /// Revoke all mappings of `token` in this tree, batching PTE unmaps behind one
+    /// TLB invalidation. A failed clear or invalidate keeps the affected ranges on
+    /// the tree and prevents release of the provider lease.
+    #[inline(never)]
+    fn revoke_io_token_with(
+        &mut self,
+        token: u64,
+        mut flush: impl FnMut(&mut Self) -> Result<(), NvStatus>,
+    ) -> bool {
+        if self.io_maps.is_empty() {
+            return true;
+        }
+        if self.lost_and_stopped() {
+            self.drop_io_token(token);
+            return true;
+        }
+        // The tables are gone but the GPU may still use cached translations.
+        if self.vid_lost {
+            let mut found = false;
+            for entry in self.io_maps.iter_mut() {
+                if entry.token == token {
+                    entry.unconfirmed = true;
+                    found = true;
+                }
+            }
+            return !found;
+        }
+        // Try to clear reachable PTEs even on a quarantined tree. A successful
+        // flush alone cannot settle an earlier failed clear or pending restore.
+        let pre_unconfirmed = self.has_unconfirmed_pte_state();
+        let prev_rollback = self.tlb_rollback_pending;
+        let mut found = false;
+        let len = self.io_maps.len();
+        for i in 0..len {
+            let entry = self.io_maps.as_slice()[i];
+            if entry.token != token {
+                continue;
+            }
+            found = true;
+            let (prep, _) =
+                self.prepare_unmap_boundaries(entry.base, entry.length, SplitTlb::Locked);
+            // A failed boundary split can still leave interior PTEs we can clear.
+            let unmapped = self.unmap_range_best_effort(entry.base, entry.length);
+            if !unmapped {
+                self.note_refused_clear();
+            }
+            // Record per-entry PTE clear status temporarily; resolved after the single flush below.
+            self.io_maps.as_mut_slice()[i].unconfirmed = !(prep.is_ok() && unmapped);
+        }
+        if !found {
+            return true;
+        }
+        // Always flush after attempting PTE clears so partial clears on quarantined trees
+        // still drop stale TLB translations.
+        let flushed = flush(self);
+        if pre_unconfirmed && prev_rollback {
+            self.tlb_rollback_pending = true;
+        }
+        let tree_confirmed = !pre_unconfirmed
+            && flushed.is_ok()
+            && !self.tlb_rollback_pending
+            && !self.has_unconfirmed_pte_state()
+            && !self.vid_lost;
+        let mut all_confirmed = true;
+        let mut any_confirmed = false;
+        for entry in self.io_maps.iter_mut() {
+            if entry.token != token {
+                continue;
+            }
+            if tree_confirmed && !entry.unconfirmed {
+                entry.length = 0;
+                any_confirmed = true;
+            } else {
+                entry.unconfirmed = true;
+                all_confirmed = false;
+            }
+        }
+        if any_confirmed {
+            self.retain_io_maps(|entry| entry.length != 0);
+        }
+        if !all_confirmed && self.token != 0 && !self.pdb_detached {
+            // Try to detach the page directory once while its VA space is still registered.
+            let _ = quarantine_tree_with(self, true, |client, handle, gsp_backed| {
+                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+                unsafe {
+                    rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
+                }
+            });
+        }
+        all_confirmed
     }
 
     /// The tree lost its video memory ([`lose_vid_area`]) and the GPU was confirmed stopped: nothing walks its tables
@@ -3715,6 +3977,93 @@ fn v3_tables(_gpu_id: u32) -> bool {
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+/// Conservative upper bound on total live `TreeIoMap` entries across all page trees so
+/// `revoke_io_token` / `retry_io_retire_gpu` return in O(1) when no peer BAR is mapped in UVM.
+static IO_MAPS_LIVE_HINT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn io_maps_hint_sub(n: usize) {
+    if n == 0 {
+        return;
+    }
+    let mut cur = IO_MAPS_LIVE_HINT.load(Ordering::Relaxed);
+    loop {
+        debug_assert!(cur >= n, "IO_MAPS_LIVE_HINT underflow");
+        let next = cur.saturating_sub(n);
+        match IO_MAPS_LIVE_HINT.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Revoke the peer BAR token on every active tree, including trees held after
+/// VA space removal. Return false if any translation may still be in use.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+pub(crate) unsafe fn revoke_io_token(token: u64) -> bool {
+    if IO_MAPS_LIVE_HINT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut all_confirmed = true;
+    // SAFETY: caller holds `nv_rs_uvm_lock`, serializing `PAGE_TREES`.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees.iter_mut() {
+        if !tree.active || tree.io_maps.is_empty() {
+            continue;
+        }
+        if !tree.revoke_io_token_with(token, SysmemPageTree::flush_tlb_or_latch) {
+            all_confirmed = false;
+        }
+    }
+    all_confirmed
+}
+
+/// Retry one GPU's mappings or all GPUs when `gpu_id == 0`. Return true only
+/// when no active tree on any GPU retains the token.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`. Set `hardware_quiesced`
+/// only after confirming that the named GPU has stopped DMA.
+pub(crate) unsafe fn retry_io_retire_gpu(
+    gpu_id: u32,
+    token: u64,
+    hardware_quiesced: bool,
+) -> bool {
+    if IO_MAPS_LIVE_HINT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let mut any_remaining = false;
+    let quiesced_stop = hardware_quiesced
+        && gpu_id != 0
+        && !gpu_dma_retained(gpu_id)
+        && !gpu_dma_quarantined(gpu_id);
+    // SAFETY: caller holds `nv_rs_uvm_lock`, serializing `PAGE_TREES`.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees.iter_mut() {
+        if !tree.active || tree.io_maps.is_empty() {
+            continue;
+        }
+        if gpu_id != 0 && tree.gpu_id != gpu_id {
+            if tree.io_maps.iter().any(|m| m.token == token) {
+                any_remaining = true;
+            }
+            continue;
+        }
+        if quiesced_stop {
+            tree.drop_io_token(token);
+        } else if !tree.revoke_io_token_with(token, SysmemPageTree::flush_tlb_or_latch) {
+            any_remaining = true;
+        }
+    }
+    !any_remaining
+}
 static mut PT_DMA_SCRATCH: [u64; 512] = [0; 512];
 static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
 /// Pages per `nv_rs_uvm_alloc_insert_pages` call (`NV_RS_UVM_INSERT_BATCH` in uvm_node.c).
@@ -5196,6 +5545,30 @@ fn is_peer_vram(mapping_gpu: u32, owner: u32) -> bool {
     mapping_gpu != 0 && owner != mapping_gpu
 }
 
+fn validate_external_object_bounds(
+    memory: &RmUserObject,
+    backing: Option<rmapi_node::ExternalMemory>,
+    length: u64,
+    offset: u64,
+) -> Result<rmapi_node::ExternalMemory, NvStatus> {
+    if !memory.kernel_pin {
+        // SAFETY: caller holds `nv_rs_rmapi_lock`.
+        let st = unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        };
+        if st != status::OK {
+            return Err(st);
+        }
+    }
+    let Some(backing) = backing else {
+        return Err(status::INVALID_ARGUMENT);
+    };
+    if offset.checked_add(length).is_none_or(|end| end > backing.size) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(backing)
+}
+
 /// Ownership and backing bounds for one external allocation. `map_external` and the
 /// preflight before an overlapping map is removed both use this, so a rejected
 /// object cannot drop the mapping that already covers the VA.
@@ -5204,21 +5577,9 @@ fn external_object_bounds(
     length: u64,
     offset: u64,
 ) -> Result<rmapi_node::ExternalMemory, NvStatus> {
-    if !memory.kernel_pin {
-        let st = unsafe {
-            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
-        };
-        if st != status::OK {
-            return Err(st);
-        }
-    }
-    let Some(backing) = (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }) else {
-        return Err(status::INVALID_ARGUMENT);
-    };
-    if offset.checked_add(length).is_none_or(|end| end > backing.size) {
-        return Err(status::INVALID_ARGUMENT);
-    }
-    Ok(backing)
+    // SAFETY: caller holds `nv_rs_rmapi_lock`.
+    let backing = unsafe { rmapi_node::lookup_memory(memory.client, memory.object) };
+    validate_external_object_bounds(memory, backing, length, offset)
 }
 
 /// Names handed to `nv_rs_uvm_procfs_add_gpu`, written in place under `nv_rs_uvm_lock`.
@@ -5438,20 +5799,20 @@ impl KernelUvmBackend {
         status::OK
     }
 
-    fn lookup_replacement_mem(
+    fn validate_replacement_mem(
         memory: &RmUserObject,
+        backing: Option<rmapi_node::ExternalMemory>,
         base: u64,
         length: u64,
         offset: u64,
-    ) -> Option<(bool, u32, u64)> {
+    ) -> Option<rmapi_node::ExternalMemory> {
         if (base & (PAGE_4K - 1)) != 0
             || (offset & (PAGE_4K - 1)) != 0
             || (length & (PAGE_4K - 1)) != 0
         {
             return None;
         }
-        let backing = external_object_bounds(memory, length, offset).ok()?;
-        Some((backing.is_video, backing.gpu, backing.address))
+        validate_external_object_bounds(memory, backing, length, offset).ok()
     }
 
     /// Inspection-only sysmem DMA lookup for replacement preflight: reads already-mapped DMA
@@ -5829,11 +6190,12 @@ impl Backend for KernelUvmBackend {
             return Ok(status::BUSY_RETRY);
         }
         let is_peer_vram = is_video && is_peer_vram(tree.gpu_id, mem_gpu_id);
+        let is_io_memory = backing.is_io_memory;
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
             attributes.caching_type,
             backing.device_read_only,
-            backing.gpu_cacheable && !is_peer_vram,
+            backing.gpu_cacheable && !is_peer_vram && !is_io_memory,
         ) {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
@@ -5843,25 +6205,34 @@ impl Backend for KernelUvmBackend {
             Err(st) => return Ok(st),
         };
         if is_peer_vram {
-            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
-            // even if the caller passes `caching_type=2` (`ForceCached`).
-            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+            // Peer VRAM bypasses local L2 even with `ForceCached`, and disables
+            // atomics over PCIe while keeping them over NVLink (`uvm_volta_mmu.c:178-251`).
             cached = false;
+            // SAFETY: `map_external` runs under `nv_rs_rmapi_lock`.
             let has_nvlink = unsafe {
                 rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
                     && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
             };
             prot = mmu_v2::peer_protection(prot, has_nvlink);
+        } else if is_io_memory {
+            // Peer PCIe BARs map through SYS_COH uncached (`VOL = 1`) even on `ForceCached`;
+            // protection and atomic bits follow `external_mapping_attributes` (`nv_gpu_ops.c`).
+            cached = false;
         }
         self.last_map_cached_sysmem = cached && !is_video;
+        if (base & (PAGE_4K - 1)) != 0
+            || (offset & (PAGE_4K - 1)) != 0
+            || (length & (PAGE_4K - 1)) != 0
+        {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        // A new I/O mapping needs a slot even if its rollback fails.
+        let (io_splits, overlaps_io) = tree.io_map_range_info(base, length);
+        let io_need = io_splits.saturating_add(usize::from(is_io_memory));
+        if io_need > 0 && !tree.reserve_io_maps(io_need) {
+            return Ok(status::NO_MEMORY);
+        }
         if is_video {
-            if (base & (PAGE_4K - 1)) != 0
-                || (offset & (PAGE_4K - 1)) != 0
-                || (length & (PAGE_4K - 1)) != 0
-            {
-                return Ok(status::INVALID_ARGUMENT);
-            }
             let mut peer_id: Option<u8> = None;
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
@@ -5973,18 +6344,19 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            return Ok(finish_or_rollback_external_map(
+            if overlaps_io && map_res.is_ok() {
+                tree.tlb_flush_needed = true;
+            }
+            let st = finish_or_rollback_external_map(
                 tree,
                 base,
                 mapped_bytes,
                 map_res.err(),
-            ));
-        }
-        if (base & (PAGE_4K - 1)) != 0
-            || (offset & (PAGE_4K - 1)) != 0
-            || (length & (PAGE_4K - 1)) != 0
-        {
-            return Ok(status::INVALID_ARGUMENT);
+            );
+            if st == status::OK {
+                tree.clip_io_maps_if_confirmed(base, length, overlaps_io);
+            }
+            return Ok(st);
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
@@ -6020,8 +6392,26 @@ impl Backend for KernelUvmBackend {
         );
         match result {
             Ok(()) => {
+                if overlaps_io {
+                    tree.tlb_flush_needed = true;
+                }
                 let st = finish_or_rollback_external_map(tree, base, length, None);
-                if st != status::OK {
+                if st == status::OK {
+                    if is_io_memory {
+                        tree.record_io_map_with_overlap(
+                            token_or_vram,
+                            base,
+                            length,
+                            false,
+                            overlaps_io,
+                        );
+                    } else {
+                        tree.clip_io_maps_if_confirmed(base, length, overlaps_io);
+                    }
+                } else {
+                    if is_io_memory && tree.is_quarantined() {
+                        tree.record_io_map_with_overlap(token_or_vram, base, length, true, false);
+                    }
                     self.diagnostic = ExternalMapDiagnostic {
                         stage: c"tlb-flush".as_ptr(),
                         gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
@@ -6038,6 +6428,15 @@ impl Backend for KernelUvmBackend {
                     failure.mapped_bytes,
                     Some(failure.status),
                 );
+                if is_io_memory && failure.mapped_bytes > 0 && tree.is_quarantined() {
+                    tree.record_io_map_with_overlap(
+                        token_or_vram,
+                        base,
+                        failure.mapped_bytes,
+                        true,
+                        false,
+                    );
+                }
                 self.diagnostic = ExternalMapDiagnostic {
                     stage: failure.stage.as_ptr(),
                     gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
@@ -6081,45 +6480,133 @@ impl Backend for KernelUvmBackend {
         offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // Look up the replacement backing once and reserve tracking space before
+            // `VaSpace` removes the old mapping.
+            // SAFETY: `prepare_external_replace_tables` runs under `nv_rs_rmapi_lock`.
+            let backing = unsafe { rmapi_node::lookup_memory(memory.client, memory.object) };
+            let is_io_memory = backing.as_ref().is_some_and(|b| b.is_io_memory);
+            let (io_splits, _) = tree.io_map_range_info(base, length);
+            let io_need = io_splits.saturating_add(usize::from(is_io_memory));
+            if io_need > 0 && !tree.reserve_io_maps(io_need) {
+                return Ok(status::NO_MEMORY);
+            }
             let tree_gpu_id = tree.gpu_id;
-            let mem_cache: core::cell::Cell<Option<Option<(bool, u32, u64)>>> =
-                core::cell::Cell::new(None);
-            let mut video_cursor: Option<
-                Result<nv_rs_core::rmapi::memory::VideoRangeCursor, NvStatus>,
-            > = None;
-            let resolve_mem_off = |win_va: u64| {
-                let mem = match mem_cache.get() {
-                    Some(cached) => cached,
-                    None => {
-                        let looked_up = Self::lookup_replacement_mem(memory, base, length, offset);
-                        mem_cache.set(Some(looked_up));
-                        looked_up
+            // Probe helper shared by the 2 MiB and 64 KiB replacement checks. Peer I/O DMA
+            // mappings are always one contiguous span, so the base is peeked at most once.
+            struct ReplaceMemProbe<'a> {
+                tree_gpu_id: u32,
+                memory: &'a RmUserObject,
+                backing: Option<rmapi_node::ExternalMemory>,
+                base: u64,
+                length: u64,
+                offset: u64,
+                validated: Option<Option<rmapi_node::ExternalMemory>>,
+                io_dma_base: Option<Option<u64>>,
+                video_cursor: Option<Result<nv_rs_core::rmapi::memory::VideoRangeCursor, NvStatus>>,
+            }
+            impl ReplaceMemProbe<'_> {
+                fn resolve(&mut self, win_va: u64) -> Option<(rmapi_node::ExternalMemory, u64)> {
+                    let mem = match self.validated {
+                        Some(cached) => cached,
+                        None => {
+                            let v = KernelUvmBackend::validate_replacement_mem(
+                                self.memory,
+                                self.backing,
+                                self.base,
+                                self.length,
+                                self.offset,
+                            );
+                            self.validated = Some(v);
+                            v
+                        }
+                    }?;
+                    let win_off = self.offset.checked_add(win_va - self.base)?;
+                    Some((mem, win_off))
+                }
+
+                fn io_window_aligned(
+                    &mut self,
+                    token: u64,
+                    win_off: u64,
+                    win_len: u64,
+                    align: u64,
+                ) -> bool {
+                    let Some(base_dma) = (match self.io_dma_base {
+                        Some(cached) => cached,
+                        None => {
+                            let mut one = [0u64; 1];
+                            let resolved = (KernelUvmBackend::peek_page_dma_batch(
+                                self.tree_gpu_id,
+                                token,
+                                self.offset / PAGE_4K,
+                                &mut one,
+                            ) == 0)
+                                .then_some(one[0]);
+                            self.io_dma_base = Some(resolved);
+                            resolved
+                        }
+                    }) else {
+                        return false;
+                    };
+                    let Some(delta) = win_off.checked_sub(self.offset) else {
+                        return false;
+                    };
+                    let Some(win_dma) = base_dma.checked_add(delta) else {
+                        return false;
+                    };
+                    win_dma.checked_add(win_len).is_some() && (win_dma & (align - 1)) == 0
+                }
+
+                fn can_replace_as_2m(&mut self, win_va: u64) -> bool {
+                    let Some((mem, win_off)) = self.resolve(win_va) else {
+                        return false;
+                    };
+                    if mem.is_io_memory {
+                        return self.io_window_aligned(mem.address, win_off, PAGE_2M, PAGE_2M);
                     }
-                }?;
-                let win_off = offset.checked_add(win_va - base)?;
-                Some((mem, win_off))
-            };
+                    KernelUvmBackend::replacement_window_uses_2m(
+                        self.tree_gpu_id,
+                        self.memory,
+                        (mem.is_video, mem.gpu, mem.address),
+                        win_off,
+                        &mut self.video_cursor,
+                    )
+                }
+
+                fn can_replace_as_64k(&mut self, win_start: u64, win_len: u64) -> bool {
+                    let Some((mem, win_off)) = self.resolve(win_start) else {
+                        return false;
+                    };
+                    if mem.is_io_memory {
+                        return win_len != 0
+                            && (win_len & (PAGE_64K - 1)) == 0
+                            && win_len <= PAGE_2M
+                            && self.io_window_aligned(mem.address, win_off, win_len, PAGE_64K);
+                    }
+                    KernelUvmBackend::replacement_window_uses_64k(
+                        self.tree_gpu_id,
+                        (mem.is_video, mem.gpu, mem.address),
+                        win_off,
+                        win_len,
+                    )
+                }
+            }
+            let probe = core::cell::RefCell::new(ReplaceMemProbe {
+                tree_gpu_id,
+                memory,
+                backing,
+                base,
+                length,
+                offset,
+                validated: None,
+                io_dma_base: None,
+                video_cursor: None,
+            });
             let (prep, changed) = tree.prepare_replace_small_tables(
                 base,
                 length,
-                |win_va| {
-                    let Some((mem, win_off)) = resolve_mem_off(win_va) else {
-                        return false;
-                    };
-                    Self::replacement_window_uses_2m(
-                        tree_gpu_id,
-                        memory,
-                        mem,
-                        win_off,
-                        &mut video_cursor,
-                    )
-                },
-                |win_start, win_len| {
-                    let Some((mem, win_off)) = resolve_mem_off(win_start) else {
-                        return false;
-                    };
-                    Self::replacement_window_uses_64k(tree_gpu_id, mem, win_off, win_len)
-                },
+                |win_va| probe.borrow_mut().can_replace_as_2m(win_va),
+                |win_start, win_len| probe.borrow_mut().can_replace_as_64k(win_start, win_len),
             );
             return Ok(self.finish_prepare_step(tree, prep, changed));
         }
@@ -6196,6 +6683,11 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space).filter(|tree| !tree.lost_and_stopped()) {
+            // An unmap can split several overlapping records after a failed rollback.
+            let (io_splits, overlaps_io) = tree.io_map_range_info(base, length);
+            if io_splits > 0 && !tree.reserve_io_maps(io_splits) {
+                return Ok(UnmapOutcome::PreUnmapFailed(status::NO_MEMORY));
+            }
             // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
             // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
             // with every translation of the range still in place.
@@ -6221,6 +6713,7 @@ impl Backend for KernelUvmBackend {
             if tree.clear_refused {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
             }
+            tree.clip_io_maps_if_confirmed(base, length, overlaps_io);
         }
         Ok(UnmapOutcome::Ok)
     }
@@ -10551,7 +11044,7 @@ fn retire_page_trees(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
@@ -10606,6 +11099,24 @@ mod tests {
             assert_eq!(environment(&file).va_space_mm, open, "major {major:?}");
         }
         nv_rs_uvm_set_module_config(0);
+    }
+
+    /// RAII guard for the thread-local `nv_rs_test_page_dma_batch` fixture switch.
+    pub(crate) struct TestPageDmaBatchGuard;
+
+    impl TestPageDmaBatchGuard {
+        pub(crate) fn enable() -> Self {
+            // SAFETY: toggles only the current thread's kernel-unit DMA batch stub.
+            unsafe { nv_rs_test_page_dma_batch(true) };
+            Self
+        }
+    }
+
+    impl Drop for TestPageDmaBatchGuard {
+        fn drop(&mut self) {
+            // SAFETY: resets only the current thread's kernel-unit DMA batch stub.
+            unsafe { nv_rs_test_page_dma_batch(false) };
+        }
     }
 
     unsafe extern "C" {
@@ -26396,5 +26907,694 @@ mod tests {
         assert_eq!(take_migrate_target(&mut target, OTHER), None);
         assert_eq!(target, None);
         assert_eq!(take_migrate_target(&mut target, FILE), None);
+    }
+
+    /// A held tree retains its peer BAR ranges after its VA space handle is reused.
+    #[test]
+    fn peer_io_per_tree_io_tracking_handles_split_unconfirmed_held_and_handle_reuse() {
+        const FILE: usize = 0x4200;
+        const GPU: u32 = 0x0007_0323;
+        const TOKEN: u64 = 0xdead_0323;
+        const BASE: u64 = 0x1_0000_0000;
+        let _trees = PageTreesTestGuard::lock();
+
+        let held_slot = push_tree(FILE, GPU, TreeHold::PendingRootRetirement);
+        let reused_slot = push_tree(FILE, GPU, TreeHold::Normal);
+        // SAFETY: `PageTreesTestGuard` serializes `PAGE_TREES`.
+        unsafe {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            // `finish_va_space_removal` clears the old tree's handle.
+            trees.as_mut_slice()[held_slot].token = 0;
+            trees.as_mut_slice()[reused_slot].token = u64::from(GPU);
+
+            assert!(trees.as_mut_slice()[held_slot].reserve_io_maps(4));
+            trees.as_mut_slice()[held_slot].record_io_map(TOKEN, BASE, 4 * PAGE_4K, false);
+            trees.as_mut_slice()[held_slot].clip_io_maps(BASE + PAGE_4K, PAGE_4K);
+            assert_eq!(trees.as_slice()[held_slot].io_maps.len(), 2);
+            assert_eq!(
+                (
+                    trees.as_slice()[held_slot].io_maps.as_slice()[0].base,
+                    trees.as_slice()[held_slot].io_maps.as_slice()[0].length,
+                ),
+                (BASE, PAGE_4K)
+            );
+            assert_eq!(
+                (
+                    trees.as_slice()[held_slot].io_maps.as_slice()[1].base,
+                    trees.as_slice()[held_slot].io_maps.as_slice()[1].length,
+                ),
+                (BASE + 2 * PAGE_4K, 2 * PAGE_4K)
+            );
+
+            // A failed invalidate keeps both split ranges and the rollback record.
+            trees.as_mut_slice()[held_slot].tlb_rollback_pending = true;
+            trees.as_mut_slice()[held_slot].record_io_map(TOKEN, BASE + 8 * PAGE_4K, PAGE_4K, true);
+            assert!(!trees.as_mut_slice()[held_slot]
+                .revoke_io_token_with(TOKEN, |_| Err(NvStatus(0x65))));
+            assert_eq!(trees.as_slice()[held_slot].io_maps.len(), 3);
+            assert!(trees.as_slice()[held_slot]
+                .io_maps
+                .iter()
+                .all(|m| m.unconfirmed));
+
+            // This mock flush returns success without clearing the rollback flag.
+            assert!(!trees.as_mut_slice()[held_slot].revoke_io_token_with(TOKEN, |_| Ok(())));
+            assert_eq!(trees.as_slice()[held_slot].io_maps.len(), 3);
+
+            trees.as_mut_slice()[held_slot].tlb_rollback_pending = false;
+            assert!(trees.as_mut_slice()[held_slot].revoke_io_token_with(TOKEN, |_| Ok(())));
+            assert!(trees.as_slice()[held_slot].io_maps.is_empty());
+
+            // A flush cannot resolve an earlier refused PTE clear.
+            trees.as_mut_slice()[held_slot].clear_refused = true;
+            trees.as_mut_slice()[held_slot].tlb_rollback_pending = true;
+            trees.as_mut_slice()[held_slot].record_io_map(TOKEN, BASE, PAGE_4K, true);
+            let mut flush_calls = 0usize;
+            assert!(!trees.as_mut_slice()[held_slot].revoke_io_token_with(TOKEN, |_| {
+                flush_calls += 1;
+                Ok(())
+            }));
+            assert!(flush_calls >= 1, "writable quarantined tree must still clear PTEs and flush");
+            assert!(trees.as_slice()[held_slot].tlb_rollback_pending);
+            assert_eq!(trees.as_slice()[held_slot].io_maps.len(), 1);
+            trees.as_mut_slice()[held_slot].clear_refused = false;
+            trees.as_mut_slice()[held_slot].tlb_rollback_pending = false;
+
+            // Once DMA has stopped, the lost tree needs no further TLB invalidation.
+            trees.as_mut_slice()[held_slot].hold = TreeHold::Kept;
+            trees.as_mut_slice()[held_slot].vid_lost = true;
+            assert!(trees.as_slice()[held_slot].lost_and_stopped());
+            assert!(retry_io_retire_gpu(GPU, TOKEN, false));
+            assert!(trees.as_slice()[held_slot].io_maps.is_empty());
+
+            let mut pools = SemaphorePoolTable::new();
+            trees.as_mut_slice()[held_slot].destroy(&mut pools);
+            trees.as_mut_slice()[reused_slot].destroy(&mut pools);
+        }
+    }
+
+    fn alloc_test_rm_client_and_device(rm_node: &rmapi_node::TestRmapiNode, gpu: u32) -> u32 {
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: 1,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let mut noop = NoOpObjects;
+        let st =
+            // SAFETY: serialized under `test_rmapi_node()`.
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            };
+        assert_eq!(st, status::OK);
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        let imported =
+            // SAFETY: serialized under `test_rmapi_node()`.
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .import_resource(&caller, client, client, &mut device, 0x0080, gpu, false)
+                    .is_ok()
+            };
+        assert!(imported);
+        client
+    }
+
+    /// Both a video replacement and an unmap need space to split overlapping I/O records.
+    #[test]
+    fn peer_io_uvm_video_and_sysmem_io_reserve_oom_leaves_ptes_and_flushes_unchanged() {
+        const GPU: u32 = 0x0007_0324;
+        const TOKEN: u64 = 0x77_0324;
+        const H_VIDEO: u32 = 0x5c00_0040;
+        const IO_TOK_A: u64 = 0xdead_1001;
+        const IO_TOK_B: u64 = 0xdead_1002;
+        const BASE: u64 = 0x2_0000_0000;
+
+        let _page_trees = PageTreesTestGuard::lock();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let _tlb_ok = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+
+        let client = alloc_test_rm_client_and_device(&rm_node, GPU);
+        // SAFETY: serialized under `test_rmapi_node()`.
+        unsafe {
+            (&mut *rm_node.node)
+                .classes
+                .memory
+                .insert(nv_rs_core::rmapi::memory::Object {
+                    client,
+                    handle: H_VIDEO,
+                    gpu: GPU,
+                    size: PAGE_4K,
+                    backing: nv_rs_core::rmapi::memory::Backing::Video {
+                        offset: 0x40_0000,
+                        bytes: PAGE_4K,
+                        page: PAGE_4K,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        }
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        tree.owner = 1;
+        // Fill the vector so splitting the two overlapping records requires allocation.
+        assert!(tree.reserve_io_maps(8));
+        assert_eq!(tree.io_maps.cap(), 8);
+        tree.record_io_map(IO_TOK_A, BASE, 4 * PAGE_4K, true);
+        tree.record_io_map(IO_TOK_B, BASE, 4 * PAGE_4K, true);
+        for k in 0..6u64 {
+            tree.record_io_map(
+                IO_TOK_A,
+                BASE + (16 + k * 2) * PAGE_4K,
+                PAGE_4K,
+                false,
+            );
+        }
+        assert_eq!(tree.io_maps.len(), 8);
+        assert_eq!(tree.io_map_range_info(BASE + PAGE_4K, PAGE_4K).0, 2);
+        assert!(tree.map_page_4k(
+            BASE + PAGE_4K,
+            0x9_9000,
+            false,
+            Protection::ReadWrite,
+            false,
+        ));
+        let pte_before = read_pte(&tree, BASE + PAGE_4K);
+        assert_ne!(pte_before, 0);
+
+        // SAFETY: serialized under `_page_trees`.
+        let slot = unsafe {
+            (*ptr::addr_of_mut!(PAGE_TREES))
+                .push(tree)
+                .expect("tree slot")
+        };
+
+        let mem_video = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_VIDEO,
+            kernel_pin: true,
+        };
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1, // ReadWriteAtomic
+            caching_type: 1, // ForceUncached
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        TLB_MEMBARS.take();
+        let writes_before = fake_vid_mem::with(|f| f.scalar_writes);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                backend.map_external(TOKEN, &mem_video, BASE + PAGE_4K, PAGE_4K, 0, &attrs),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        assert_eq!(fake_vid_mem::with(|f| f.scalar_writes), writes_before);
+        assert!(TLB_MEMBARS.take().is_empty());
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            let t = &(*ptr::addr_of!(PAGE_TREES)).as_slice()[slot];
+            assert_eq!(read_pte(t, BASE + PAGE_4K), pte_before);
+            assert_eq!(t.io_maps.len(), 8);
+        }
+
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                backend.unmap_external_checked(TOKEN, BASE + PAGE_4K, PAGE_4K),
+                Ok(UnmapOutcome::PreUnmapFailed(status::NO_MEMORY))
+            );
+        }
+        assert_eq!(fake_vid_mem::with(|f| f.scalar_writes), writes_before);
+        assert!(TLB_MEMBARS.take().is_empty());
+
+        // Replacing an I/O range requires a system memory barrier.
+        assert_eq!(
+            backend.map_external(TOKEN, &mem_video, BASE + PAGE_4K, PAGE_4K, 0, &attrs),
+            Ok(status::OK)
+        );
+        let membars = TLB_MEMBARS.take();
+        assert!(
+            membars.contains(&InvalidateMembar::Sys),
+            "overwriting a peer IO extent must flush with InvalidateMembar::Sys (got {membars:?})"
+        );
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            assert_eq!(trees.as_slice()[slot].io_maps.len(), 10);
+            let mut pools = SemaphorePoolTable::new();
+            trees.as_mut_slice()[slot].destroy(&mut pools);
+        }
+    }
+
+    #[test]
+    fn peer_io_uvm_replace_oom_and_quarantined_revoke_clears_ptes() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+
+        const GPU: u32 = 0x0007_0328;
+        const TOKEN: u64 = 0x77_0328;
+        const H_IO_NEW: u32 = 0x5c00_0050;
+        const IO_TOK_OLD: u64 = 0xdead_1000;
+        const IO_TOK_NEW: u64 = 0xdead_2000;
+        const BASE: u64 = 0x3_0000_0000;
+
+        let _page_trees = PageTreesTestGuard::lock();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let _tlb_ok = TlbInvalidateGuard::completes();
+
+        let client = alloc_test_rm_client_and_device(&rm_node, GPU);
+        // SAFETY: serialized under `test_rmapi_node()`.
+        unsafe {
+            (&mut *rm_node.node)
+                .classes
+                .memory
+                .insert(Object {
+                    client,
+                    handle: H_IO_NEW,
+                    gpu: GPU,
+                    size: PAGE_4K,
+                    backing: Backing::IoMemory {
+                        token: IO_TOK_NEW,
+                        phys: 0x8300_0000,
+                        writable: true,
+                        pte_kind: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        }
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        tree.owner = 1;
+        // The replacement needs slots for the old mapping's tail and the new range.
+        assert!(tree.reserve_io_maps(8));
+        assert_eq!(tree.io_maps.cap(), 8);
+        tree.record_io_map(IO_TOK_OLD, BASE, 4 * PAGE_4K, false);
+        for k in 0..7u64 {
+            tree.record_io_map(IO_TOK_OLD, BASE + (16 + k * 2) * PAGE_4K, PAGE_4K, false);
+        }
+        assert!(tree.map_page_4k(BASE + PAGE_4K, 0x8_8000, false, Protection::ReadWrite, false));
+        let pte_before = read_pte(&tree, BASE + PAGE_4K);
+        assert_ne!(pte_before, 0);
+
+        // SAFETY: serialized under `_page_trees`.
+        let slot = unsafe {
+            (*ptr::addr_of_mut!(PAGE_TREES))
+                .push(tree)
+                .expect("tree slot")
+        };
+
+        let mem_io_new = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_IO_NEW,
+            kernel_pin: true,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                backend.prepare_external_replace_tables(
+                    TOKEN,
+                    BASE + PAGE_4K,
+                    PAGE_4K,
+                    &mem_io_new,
+                    0
+                ),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            let t = &mut (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[slot];
+            assert_eq!(read_pte(t, BASE + PAGE_4K), pte_before);
+        }
+
+        // Verify peer I/O PTE flags: VOL=1 overrides ForceCached; RO and ATOMIC_DISABLE
+        // follow mapping_type and device_read_only.
+        const H_IO_RO: u32 = 0x5c00_0051;
+        const IO_TOK_RO: u64 = 0xdead_3000;
+        // SAFETY: serialized under `test_rmapi_node()`.
+        unsafe {
+            (&mut *rm_node.node)
+                .classes
+                .memory
+                .insert(Object {
+                    client,
+                    handle: H_IO_RO,
+                    gpu: GPU,
+                    size: PAGE_4K,
+                    backing: Backing::IoMemory {
+                        token: IO_TOK_RO,
+                        phys: 0x8301_0000,
+                        writable: false,
+                        pte_kind: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: true,
+                    duped: false,
+                })
+                .unwrap();
+        }
+        let mem_io_ro = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_IO_RO,
+            kernel_pin: true,
+        };
+        let attrs_default_cached = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 0, // Default -> ReadWriteAtomic unless device_read_only
+            caching_type: 2, // ForceCached -> must still emit VOL = 1 for peer I/O
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let attrs_rw_no_atomic = MappingAttributes {
+            mapping_type: 2, // ReadWrite -> ATOMIC_DISABLE = 1
+            ..attrs_default_cached
+        };
+        {
+            let _dma = TestPageDmaBatchGuard::enable();
+            assert_eq!(
+                backend.map_external(
+                    TOKEN,
+                    &mem_io_new,
+                    BASE + 8 * PAGE_4K,
+                    PAGE_4K,
+                    0,
+                    &attrs_default_cached
+                ),
+                Ok(status::OK)
+            );
+            assert_eq!(
+                backend.map_external(
+                    TOKEN,
+                    &mem_io_new,
+                    BASE + 9 * PAGE_4K,
+                    PAGE_4K,
+                    0,
+                    &attrs_rw_no_atomic
+                ),
+                Ok(status::OK)
+            );
+            assert_eq!(
+                backend.map_external(
+                    TOKEN,
+                    &mem_io_ro,
+                    BASE + 10 * PAGE_4K,
+                    PAGE_4K,
+                    0,
+                    &attrs_default_cached
+                ),
+                Ok(status::OK)
+            );
+        }
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            let t = &(*ptr::addr_of!(PAGE_TREES)).as_slice()[slot];
+            let pte_def = read_pte(t, BASE + 8 * PAGE_4K);
+            let pte_rw = read_pte(t, BASE + 9 * PAGE_4K);
+            let pte_ro = read_pte(t, BASE + 10 * PAGE_4K);
+            assert_eq!(pte_def & mmu_v2::PTE_VALID_TRUE, mmu_v2::PTE_VALID_TRUE);
+            assert_eq!((pte_def >> 1) & 3, 2, "peer I/O uses SYS_COH aperture");
+            assert_eq!(
+                pte_def & mmu_v2::PTE_VOL_TRUE,
+                mmu_v2::PTE_VOL_TRUE,
+                "peer I/O forces VOL=1"
+            );
+            assert_eq!(pte_def & mmu_v2::PTE_READ_ONLY_TRUE, 0);
+            assert_eq!(
+                pte_def & mmu_v2::PTE_ATOMIC_DISABLE_TRUE,
+                0,
+                "Default peer I/O matches RM/GSP ATOMIC_DISABLE=0"
+            );
+            assert_eq!(pte_rw & mmu_v2::PTE_VOL_TRUE, mmu_v2::PTE_VOL_TRUE);
+            assert_eq!(pte_rw & mmu_v2::PTE_READ_ONLY_TRUE, 0);
+            assert_eq!(
+                pte_rw & mmu_v2::PTE_ATOMIC_DISABLE_TRUE,
+                mmu_v2::PTE_ATOMIC_DISABLE_TRUE
+            );
+            assert_eq!(pte_ro & mmu_v2::PTE_VOL_TRUE, mmu_v2::PTE_VOL_TRUE);
+            assert_eq!(pte_ro & mmu_v2::PTE_READ_ONLY_TRUE, mmu_v2::PTE_READ_ONLY_TRUE);
+            assert_eq!(
+                pte_ro & mmu_v2::PTE_ATOMIC_DISABLE_TRUE,
+                mmu_v2::PTE_ATOMIC_DISABLE_TRUE
+            );
+        }
+        assert_eq!(
+            backend.unmap_external(TOKEN, BASE + 8 * PAGE_4K, 3 * PAGE_4K),
+            Ok(status::OK)
+        );
+        // SAFETY: serialized under `_page_trees` and `test_rmapi_node()`; borrows of
+        // `PAGE_TREES` do not span calls to `revoke_io_token` / `retry_io_retire_gpu`.
+        unsafe {
+            let _ = (&mut *rm_node.node).classes.memory.remove(client, H_IO_RO);
+            (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[slot].quarantine_unset_pending = true;
+
+            // A pending PDB detach keeps the record even after the PTE is cleared.
+            assert!(!revoke_io_token(IO_TOK_OLD));
+            let t = &(*ptr::addr_of!(PAGE_TREES)).as_slice()[slot];
+            assert_eq!(
+                read_pte(t, BASE + PAGE_4K),
+                0,
+                "revoke_io_token must clear writable PTEs even when tree has pre-existing unconfirmed state"
+            );
+            assert!(
+                t.io_maps.iter().all(|e| e.token != IO_TOK_OLD || e.unconfirmed),
+                "unconfirmed entries must stay tracked after quarantined revoke"
+            );
+
+            // A confirmed stop also retires trees with page tables in system memory.
+            assert!(!retry_io_retire_gpu(GPU, IO_TOK_OLD, false));
+            assert!(retry_io_retire_gpu(GPU, IO_TOK_OLD, true));
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            assert!(trees.as_slice()[slot].io_maps.is_empty());
+            let mut pools = SemaphorePoolTable::new();
+            trees.as_mut_slice()[slot].destroy(&mut pools);
+            let _ = (&mut *rm_node.node).classes.memory.remove(client, H_IO_NEW);
+        }
+    }
+
+    #[test]
+    fn peer_io_uvm_revoke_batches_into_single_tlb_flush_and_replace_peeks_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+
+        const GPU: u32 = 0x0007_0329;
+        const TOKEN: u64 = 0x77_0329;
+        const H_IO: u32 = 0x5c00_0060;
+        const IO_TOK: u64 = 0xdead_4000;
+        const BASE: u64 = 0x4_0000_0000;
+        const WINDOWS: u64 = 16;
+
+        let _page_trees = PageTreesTestGuard::lock();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let _tlb_ok = TlbInvalidateGuard::completes();
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert!(tree.reserve_io_maps(64));
+        for k in 0..64u64 {
+            tree.record_io_map(IO_TOK, BASE + k * 2 * PAGE_4K, PAGE_4K, false);
+        }
+        assert_eq!(tree.io_maps.len(), 64);
+        let mut flush_calls = 0usize;
+        assert!(tree.revoke_io_token_with(IO_TOK, |_| {
+            flush_calls += 1;
+            Ok(())
+        }));
+        assert_eq!(
+            flush_calls, 1,
+            "64 mapped ranges of one peer BAR token must share one TLB invalidation"
+        );
+        assert!(tree.io_maps.is_empty());
+
+        // Regression test: if a first revoke fails its TLB flush and detaches the PDB
+        // (`pdb_detached == true`), a subsequent retry whose flush succeeds must still
+        // settle the mapping instead of staying wedged forever in RETAINED_PENDING.
+        let retry_va = BASE + WINDOWS * PAGE_2M;
+        assert!(tree.reserve_io_maps(1));
+        assert!(tree.map_page_4k(
+            retry_va,
+            0x8800_0000,
+            false,
+            Protection::ReadWrite,
+            false,
+        ));
+        tree.record_io_map(IO_TOK, retry_va, PAGE_4K, false);
+        tree.pdb_detached = true;
+        assert!(!tree.revoke_io_token_with(IO_TOK, |_| Err(NvStatus(0x65))));
+        assert_eq!(tree.io_maps.len(), 1);
+        assert!(tree.io_maps.as_slice()[0].unconfirmed);
+        assert!(
+            tree.revoke_io_token_with(IO_TOK, |_| Ok(())),
+            "detached PDB must not prevent a clean retry flush from retiring the peer BAR"
+        );
+        assert!(tree.io_maps.is_empty());
+        tree.pdb_detached = false;
+
+        // Populate a 16 x 2 MiB existing mapping with 2 MiB leaves so prepare_external_replace_tables
+        // queries every 2 MiB window; peer I/O replacement must peek only 1 single-page DMA base.
+        let client = alloc_test_rm_client_and_device(&rm_node, GPU);
+        // SAFETY: serialized under `test_rmapi_node()`.
+        unsafe {
+            (&mut *rm_node.node)
+                .classes
+                .memory
+                .insert(Object {
+                    client,
+                    handle: H_IO,
+                    gpu: GPU,
+                    size: WINDOWS * PAGE_2M,
+                    backing: Backing::IoMemory {
+                        token: IO_TOK,
+                        phys: 0x8400_0000,
+                        writable: true,
+                        pte_kind: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        }
+        for w in 0..WINDOWS {
+            assert_eq!(
+                tree.write_pte_2m(
+                    BASE + w * PAGE_2M,
+                    expected_sysmem_pte(0x9000_0000 + w * PAGE_2M, false),
+                ),
+                HugeMapResult::Mapped
+            );
+        }
+        // SAFETY: serialized under `_page_trees`.
+        let slot = unsafe {
+            (*ptr::addr_of_mut!(PAGE_TREES))
+                .push(tree)
+                .expect("tree slot")
+        };
+        let mem_io = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_IO,
+            kernel_pin: true,
+        };
+        let mut backend = KernelUvmBackend::default();
+        static PEEK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static PEEK_PAGES: AtomicUsize = AtomicUsize::new(0);
+        PEEK_CALLS.store(0, Ordering::SeqCst);
+        PEEK_PAGES.store(0, Ordering::SeqCst);
+        {
+            let _hook = PeekDmaGuard::install(|_gpu, tok, start_page, out| {
+                assert_eq!(tok, IO_TOK);
+                PEEK_CALLS.fetch_add(1, Ordering::SeqCst);
+                PEEK_PAGES.fetch_add(out.len(), Ordering::SeqCst);
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x8400_0000 + (start_page + i as u64) * PAGE_4K;
+                }
+                0
+            });
+            assert_eq!(
+                backend.prepare_external_replace_tables(
+                    TOKEN,
+                    BASE,
+                    WINDOWS * PAGE_2M,
+                    &mem_io,
+                    0,
+                ),
+                Ok(status::OK)
+            );
+        }
+        assert_eq!(
+            PEEK_CALLS.load(Ordering::SeqCst),
+            1,
+            "contiguous 2 MiB peer I/O replacement must peek DMA base once across all 16 windows"
+        );
+        assert_eq!(
+            PEEK_PAGES.load(Ordering::SeqCst),
+            1,
+            "single-page DMA base peek must not fill 512 entries per window"
+        );
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            assert_eq!(
+                (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[slot].reserved_page_count(),
+                0,
+                "2 MiB-aligned contiguous peer I/O replacement needs no leaf table reservations"
+            );
+        }
+
+        // 64 KiB-aligned (non-2M-aligned) peer I/O replacement exercises both `can_replace_as_2m`
+        // (false) and `can_replace_as_64k` (true) across all 16 windows while still doing only
+        // one single-page DMA peek.
+        PEEK_CALLS.store(0, Ordering::SeqCst);
+        PEEK_PAGES.store(0, Ordering::SeqCst);
+        {
+            let _hook = PeekDmaGuard::install(|_gpu, tok, start_page, out| {
+                assert_eq!(tok, IO_TOK);
+                PEEK_CALLS.fetch_add(1, Ordering::SeqCst);
+                PEEK_PAGES.fetch_add(out.len(), Ordering::SeqCst);
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = 0x8401_0000 + (start_page + i as u64) * PAGE_4K;
+                }
+                0
+            });
+            assert_eq!(
+                backend.prepare_external_replace_tables(
+                    TOKEN,
+                    BASE,
+                    WINDOWS * PAGE_2M,
+                    &mem_io,
+                    0,
+                ),
+                Ok(status::OK)
+            );
+        }
+        assert_eq!(
+            PEEK_CALLS.load(Ordering::SeqCst),
+            1,
+            "64 KiB-aligned peer I/O replacement must share one single-page DMA peek across 2M+64K checks"
+        );
+        assert_eq!(PEEK_PAGES.load(Ordering::SeqCst), 1);
+        // SAFETY: serialized under `_page_trees` and `test_rmapi_node()`.
+        unsafe {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            assert_eq!(
+                trees.as_mut_slice()[slot].reserved_page_count(),
+                WINDOWS as usize,
+                "64 KiB-aligned peer I/O replacement reserves one big-PT leaf per 2 MiB window"
+            );
+            let mut pools = SemaphorePoolTable::new();
+            trees.as_mut_slice()[slot].destroy(&mut pools);
+            let _ = (&mut *rm_node.node).classes.memory.remove(client, H_IO);
+        }
     }
 }

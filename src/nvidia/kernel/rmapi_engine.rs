@@ -143,6 +143,13 @@ unsafe extern "C" {
         cfg6: u32,
     ) -> i32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_nvlink_link_log(
         gpu_a: u32,
         link_a: u32,
@@ -5603,35 +5610,76 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        // Resolve and retain all OS DMA page addresses during preflight so Pass 2 never
-        // repeats `nv_rs_rmapi_os_page_dma` after writing a partial PTE prefix.
+        // A single DMA segment needs only its base address during PTE construction, avoiding
+        // per-page allocation and sharing one `map_ptes_in_pdb` instantiation with the fallback.
+        let mut dma_base = 0u64;
+        // SAFETY: The caller holds `nv_rs_rmapi_lock` and `dma_base` is writable for the call.
+        let seg_rc = unsafe {
+            nv_rs_rmapi_os_dma_single_seg(
+                self.gpu_id,
+                os_token,
+                start_page,
+                page_count,
+                &mut dma_base,
+            )
+        };
         let mut dma_addrs = AutoKernelVec::<u64>::new();
-        if !dma_addrs.0.reserve_total(pages_usize) {
-            return status::NO_MEMORY;
-        }
-        for k in 0..page_count {
-            let mut phys = 0u64;
-            if unsafe { nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + k, &mut phys) }
-                != 0
-            {
-                return status::INVALID_ADDRESS;
-            }
-            if (phys & 0xfff) != 0 || phys >= nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
+        let contig_dma_base = if seg_rc == 0 {
+            let Some(dma_end) = dma_base.checked_add(span) else {
+                return status::INVALID_ARGUMENT;
+            };
+            if (dma_base & 0xfff) != 0 || dma_end > nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
                 return status::INVALID_ARGUMENT;
             }
-            if dma_addrs.0.push(phys).is_none() {
+            Some(dma_base)
+        } else if seg_rc == status::NOT_SUPPORTED.0 {
+            // Resolve every page before the first PTE write so a failed lookup needs no rollback.
+            if !dma_addrs.0.reserve_total(pages_usize) {
                 return status::NO_MEMORY;
             }
-        }
-        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
-            nv_rs_core::mmu::v2_map::encode_v2_pte(
-                dma_addrs.0.as_slice()[page as usize],
-                nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
-                pte_kind,
-                read_only,
-                volatile,
-            )
-        })
+            for k in 0..page_count {
+                let mut phys = 0u64;
+                // SAFETY: caller holds `nv_rs_rmapi_lock` and `phys` is writable for the call.
+                let rc = unsafe {
+                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + k, &mut phys)
+                };
+                if rc != 0 {
+                    return if rc == status::NOT_SUPPORTED.0 || rc == status::NO_MEMORY.0 {
+                        NvStatus(rc)
+                    } else {
+                        status::INVALID_ADDRESS
+                    };
+                }
+                if (phys & 0xfff) != 0 || phys >= nv_rs_core::mmu::v2_map::SYSMEM_PHYS_LIMIT {
+                    return status::INVALID_ARGUMENT;
+                }
+                if dma_addrs.0.push(phys).is_none() {
+                    return status::NO_MEMORY;
+                }
+            }
+            None
+        } else {
+            return NvStatus(seg_rc);
+        };
+        self.map_ptes_in_pdb(
+            pde3,
+            &[(va_base, page_count)],
+            pages_usize,
+            restore_sparse,
+            |_, page| {
+                let phys = match contig_dma_base {
+                    Some(base) => base + (page << 12),
+                    None => dma_addrs.0.as_slice()[page as usize],
+                };
+                nv_rs_core::mmu::v2_map::encode_v2_pte(
+                    phys,
+                    nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
+                    pte_kind,
+                    read_only,
+                    volatile,
+                )
+            },
+        )
     }
 
     #[inline(never)]
@@ -14019,6 +14067,30 @@ impl LiveEnginePool {
         self.engines.iter().any(|engine| engine.gpu_id == gpu_id && !engine.removing_pci.is_null())
     }
 
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn seed_removed_pci_slot(&mut self, gpu_id: u32, generation: u64, pci: *mut c_void) -> bool {
+        let Some(engine) = self.engines.iter_mut().find(|engine| engine.available()) else {
+            return false;
+        };
+        engine.gpu_id = gpu_id;
+        engine.active = false;
+        engine.retirement_pending = true;
+        engine.pci_generation = generation;
+        engine.removing_pci = pci;
+        true
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn clear_removed_pci_slot(&mut self, pci: *mut c_void) {
+        for engine in self.engines.iter_mut() {
+            if engine.removing_pci == pci {
+                engine.removing_pci = core::ptr::null_mut();
+                engine.retirement_pending = false;
+                engine.gpu_id = 0;
+            }
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retire_removed_pci(
@@ -19152,6 +19224,65 @@ mod tests {
                 }
             }
         }
+        engine.clear_and_free();
+    }
+
+    #[test]
+    fn v2_engine_sysmem_single_segment_fast_path_matches_core_and_validates_bounds() {
+        use nv_rs_core::mmu::v2_map::{
+            APERTURE_SYSMEM_COHERENT, PAGE_2M, PAGE_4K, PAGE_64K, SYSMEM_PHYS_LIMIT, encode_v2_pte,
+        };
+
+        let _dma = crate::uvm_node::tests::TestPageDmaBatchGuard::enable();
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let root = engine.ensure_rm_default_pdb().unwrap();
+
+        let va = 0x2_0000_0000;
+        let base = 0x1_2340_0000;
+        for size in [PAGE_4K, PAGE_64K, PAGE_2M] {
+            let count = size / PAGE_4K;
+            for (read_only, volatile) in [(false, true), (true, true)] {
+                let mapped = engine.map_sysmem_in_pdb_full(
+                    root, va, base, 2, count, 0, read_only, volatile, false,
+                );
+                assert_eq!(mapped, status::OK);
+                let pt = engine.walk_v2_pte4k_checked(root, va).unwrap().unwrap();
+                mock.with(|m| {
+                    for index in 0..count {
+                        let phys = base + (2 + index) * PAGE_4K;
+                        let expected =
+                            encode_v2_pte(phys, APERTURE_SYSMEM_COHERENT, 0, read_only, volatile);
+                        assert_eq!(m.read64(pt + index * 8), expected, "{size:#x} {index}");
+                    }
+                });
+            }
+        }
+        // Unaligned or out-of-range contiguous DMA base must fail closed before touching PTEs.
+        assert_eq!(
+            engine.map_sysmem_in_pdb_full(root, va, base + 0x80, 0, 1, 0, false, true, false),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            engine.map_sysmem_in_pdb_full(
+                root,
+                va,
+                SYSMEM_PHYS_LIMIT - PAGE_4K,
+                0,
+                2,
+                0,
+                false,
+                true,
+                false,
+            ),
+            status::INVALID_ARGUMENT
+        );
         engine.clear_and_free();
     }
 
@@ -26954,6 +27085,98 @@ mod tests {
                 *eng = LiveEngine::new();
                 *test_iface_registry() = new_iface_registry();
                 nv_rs_uvm_reclaim_backings();
+            }
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn peer_io_bridge_refuses_untracked_exports_and_preserves_ram() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_dup_memory, nv_rs_uvm_iface_free_duped_handle,
+            nv_rs_uvm_iface_get_external_alloc_phys_addrs, nv_rs_uvm_iface_get_external_alloc_ptes,
+            test_iface_registry,
+        };
+        use core::ptr::null_mut;
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+
+        let fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
+        let (client, parent, io, ram) = (1, 2, 3, 4);
+        let gpu = UvmFfiFixture::GPU_ID;
+        let backing = Backing::IoMemory { token: 0xdead_5101, phys: 0x8100_0000, writable: true, pte_kind: 0 };
+        // SAFETY: the fixture serializes the RM node. End each borrow before entering the bridge.
+        unsafe {
+            let node = &mut *rm.node;
+            UvmFfiFixture::add_rm_gpu(node);
+            UvmFfiFixture::bridge_client(node, client, &[(client, parent, 0x80)]);
+            for handle in [io, ram] {
+                assert_eq!(
+                    node.register_external_user_pages(client, parent, handle, gpu, 0x9000_0000 + u64::from(handle), 0x2000),
+                    status::OK
+                );
+            }
+            let obj = node.classes.memory.remove(client, io).unwrap();
+            node.classes.memory.insert(Object { backing, ..obj }).unwrap();
+        }
+
+        let duplicate = |handle, dup: &mut u32, sysmem: &mut u8, size: &mut u64| {
+            // SAFETY: all non-null outputs refer to live locals of the declared widths.
+            unsafe {
+                nv_rs_uvm_iface_dup_memory(
+                    dev, client, handle, dup, null_mut(), sysmem, null_mut(), null_mut(),
+                    null_mut(), null_mut(), size, null_mut(),
+                )
+            }
+        };
+        let (mut dup, mut sysmem, mut size) = (u32::MAX, u8::MAX, u64::MAX);
+        assert_eq!(duplicate(io, &mut dup, &mut sysmem, &mut size), status::NOT_SUPPORTED.0);
+        assert_eq!((dup, sysmem, size), (u32::MAX, u8::MAX, u64::MAX));
+        // SAFETY: no simultaneous node or registry borrows. No other thread uses this test node.
+        unsafe {
+            let table = &mut (*rm.node).classes.memory;
+            let obj = table.remove(client, io).unwrap();
+            assert!(!table.has_backing_ref(gpu, backing), "refused duplication left a pin");
+            table.insert(obj).unwrap();
+        }
+
+        // Even a preexisting bridge handle must not export MMIO addresses or PTEs.
+        // SAFETY: the fixture owns both registries. The pin stays live until free_duped_handle.
+        let prior = unsafe {
+            let owner = crate::rmapi_node::uvm_bridge_owner(client, io, 0).unwrap();
+            let pin = crate::rmapi_node::uvm_pin_memory(client, io).unwrap();
+            test_iface_registry().dup_memory(dev, client, io, owner, pin).unwrap()
+        };
+        let (mut buf, mut written, mut remaining) = ([u64::MAX; 2], 99, 99);
+        let buf_bytes = core::mem::size_of_val(&buf) as u64;
+        // SAFETY: `buf` covers `buf_bytes`, both counters are live, and the fixture owns the handles.
+        unsafe {
+            assert_eq!(
+                nv_rs_uvm_iface_get_external_alloc_ptes(
+                    vas, prior, 0, 0x1000, 2, 1, 0, 0x1000, buf.as_mut_ptr(), buf_bytes, &mut written, &mut remaining,
+                ),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!(
+                nv_rs_uvm_iface_get_external_alloc_phys_addrs(
+                    vas, prior, 0, 0x1000, 1, 0x1000, buf.as_mut_ptr(), buf_bytes, &mut written, &mut remaining,
+                ),
+                status::NOT_SUPPORTED.0
+            );
+            assert_eq!((buf, written, remaining), ([u64::MAX; 2], 99, 99));
+            assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, prior), status::OK.0);
+        }
+
+        assert_eq!(duplicate(ram, &mut dup, &mut sysmem, &mut size), status::OK.0);
+        assert_eq!((sysmem, size), (1, 0x2000));
+        // SAFETY: the duplicate was just created on this device. No node borrow overlaps the FFI call.
+        unsafe {
+            assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, dup), status::OK.0);
+            let table = &mut (*rm.node).classes.memory;
+            for handle in [io, ram] {
+                let obj = table.remove(client, handle).unwrap();
+                assert!(!table.has_backing_ref(gpu, obj.backing));
             }
         }
     }

@@ -44,6 +44,15 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
     -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
+    fn nv_rs_rmapi_os_io_memory_phys(token: u64, phys_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_register_io_memory(
+        gpu_id: u32,
+        token: u64,
+        writable: bool,
+        dma_base_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_unregister_io_memory(gpu_id: u32, token: u64);
+    fn nv_rs_rmapi_os_release_io_memory(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
@@ -669,12 +678,63 @@ impl OsMemory for KernelOs {
         // SAFETY: the token is looked up, not dereferenced; the C helper takes nv_rs_rmapi_alloc_lock itself.
         unsafe { nv_rs_rmapi_os_unlock_user_pages(pages) }
     }
-    /// The ioctl asks `os_lookup_user_io_memory`'s question before the node mutex is taken
-    /// (`nv_rs_rmapi_os_lookup_user_io`, which needs the mmap lock): a range it found in an I/O
-    /// mapping arrives as NOT_SUPPORTED (stock divergence SD-323), so one asked here is not in one,
-    /// and the answer is stock's NV_ERR_INVALID_ADDRESS.
+    /// Only the ioctl can validate an I/O mapping (stock divergence SD-323: cooperative BAR
+    /// provider lookup). Its VMA walk takes `mmap_read_lock` before the node mutex, which is
+    /// already held here.
     fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
         status::INVALID_ADDRESS
+    }
+    fn io_memory_phys(&self, token: OsToken) -> Result<u64, NvStatus> {
+        let mut phys = 0u64;
+        // SAFETY: `phys` is writable and the helper looks up `token` under `nv_rs_rmapi_alloc_lock`.
+        match unsafe { nv_rs_rmapi_os_io_memory_phys(token, &mut phys) } {
+            0 => Ok(phys),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn register_io_memory(
+        &mut self,
+        gpu: u32,
+        token: OsToken,
+        writable: bool,
+    ) -> Result<u64, NvStatus> {
+        let mut dma_base = 0u64;
+        // SAFETY: `dma_base` is writable and the helper validates the GPU and token.
+        match unsafe { nv_rs_rmapi_os_register_io_memory(gpu, token, writable, &mut dma_base) } {
+            0 => Ok(dma_base),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn unregister_io_memory(&mut self, gpu: u32, token: OsToken) {
+        // SAFETY: The helper looks up the token by value under `nv_rs_rmapi_alloc_lock`.
+        unsafe { nv_rs_rmapi_os_unregister_io_memory(gpu, token) }
+    }
+    fn release_io_memory(&mut self, token: OsToken) {
+        // SAFETY: The helper drops the token's reference under `nv_rs_rmapi_alloc_lock`.
+        unsafe { nv_rs_rmapi_os_release_io_memory(token) }
+    }
+    fn peer_mapping_override(
+        &self,
+        _gpu: u32,
+        domain: u32,
+        bus: u8,
+        slot: u8,
+        function: u8,
+    ) -> u32 {
+        let (_, global, per_device) = crate::irq::module_registry_options();
+        let addr = nv_rs_core::gpu::gv100::load::access::PciAddress {
+            domain,
+            bus,
+            slot,
+            function,
+        };
+        nv_rs_core::gpu::registry_options::device_dword(
+            global,
+            per_device,
+            addr,
+            b"PeerMappingOverride",
+        )
+        .unwrap_or(0)
     }
     fn register_user_pages(
         &mut self,

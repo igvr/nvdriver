@@ -2560,6 +2560,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
         let owner = BridgeOwner::default();
         #[cfg(not(nv_rs_edu_guest))]
         let mem_lookup = crate::rmapi_node::lookup_memory(user_client, user_memory);
+        // External UVM owns its page tables. The driver cannot revoke those
+        // translations when a peer BAR goes away, so reject I/O before pinning.
+        #[cfg(not(nv_rs_edu_guest))]
+        if mem_lookup.as_ref().is_some_and(|m| m.is_io_memory) {
+            return NV_ERR_NOT_SUPPORTED.0;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let contig_video = mem_lookup.as_ref().is_some_and(|m| m.is_video)
             && crate::rmapi_node::is_video_memory_contiguous(user_client, user_memory);
@@ -3355,6 +3361,23 @@ unsafe fn write_external_pages(
     }
 }
 
+/// Bounds-checks an external allocation backing and refuses peer I/O memory on the
+/// stock UVM-driver bridge (stock divergence SD-323).
+#[cfg(not(nv_rs_edu_guest))]
+fn validate_external_alloc_backing(
+    backing: &crate::rmapi_node::ExternalMemory,
+    offset: u64,
+    size: u64,
+) -> Result<(), NvStatus> {
+    if backing.is_io_memory {
+        return Err(NV_ERR_NOT_SUPPORTED);
+    }
+    if !external_range_fits(offset, size, backing.size) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
@@ -3389,16 +3412,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                 return nv_rs_core::uvm::status::BUSY_RETRY.0;
             };
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
-            let duped = match duped_handle_checked(iface, duped_handle) {
-                Ok(v) => v,
+            let pin = match duped_handle_checked(iface, duped_handle) {
+                Ok(Some((_, _, _, pin))) => Some(pin),
+                Ok(None) => None,
                 Err(st) => return st.0,
             };
-            if let Some((_, _, _, pin)) = duped {
-                if let Some(backing) = crate::rmapi_node::lookup_memory(0, pin) {
-                    if !external_range_fits(offset, size, backing.size) {
-                        return NvStatus::INVALID_ARGUMENT.0;
-                    }
-                    let is_video = backing.is_video;
+            if let Some(pin) = pin
+                && let Some(backing) = crate::rmapi_node::lookup_memory(0, pin)
+            {
+                if let Err(st) = validate_external_alloc_backing(&backing, offset, size) {
+                    return st.0;
+                }
+                let is_video = backing.is_video;
                     let mem_gpu_id = backing.gpu;
                     let token_or_vram = backing.address;
                     let is_peer_vram =
@@ -3455,7 +3480,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     ) {
                         return st.0;
                     }
-                }
             }
         }
         *num_written_out = to_write;
@@ -3497,16 +3521,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                 return nv_rs_core::uvm::status::BUSY_RETRY.0;
             };
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
-            let duped = match duped_handle_checked(iface, duped_handle) {
-                Ok(v) => v,
+            let pin = match duped_handle_checked(iface, duped_handle) {
+                Ok(Some((_, _, _, pin))) => Some(pin),
+                Ok(None) => None,
                 Err(st) => return st.0,
             };
-            if let Some((_, _, _, pin)) = duped {
-                if let Some(backing) = crate::rmapi_node::lookup_memory(0, pin) {
-                    if !external_range_fits(offset, size, backing.size) {
-                        return NvStatus::INVALID_ARGUMENT.0;
-                    }
-                    if let Err(st) = nv_rs_core::uvm::mmu_v2::external_mapping_attributes(
+            if let Some(pin) = pin
+                && let Some(backing) = crate::rmapi_node::lookup_memory(0, pin)
+            {
+                if let Err(st) = validate_external_alloc_backing(&backing, offset, size) {
+                    return st.0;
+                }
+                if let Err(st) = nv_rs_core::uvm::mmu_v2::external_mapping_attributes(
                         mapping_type,
                         0,
                         backing.device_read_only,
@@ -3527,7 +3553,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                     ) {
                         return st.0;
                     }
-                }
             }
         }
         *num_written_out = to_write;

@@ -482,18 +482,23 @@ static void nv_rs_remove(struct pci_dev *pdev)
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
         (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
-    }
 #ifndef NV_RS_PCI_TEST_EDU
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        {
+            bool gpu_dma_quiesced = (stop_err == 0 && clean_err == 0 &&
+                                     nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE);
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
-        if (lease) {
-            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
-                nv_rs_rmapi_unmap_pci_dma(lease);
-            nv_rs_pci_put(lease);
+            if (lease) {
+                if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
+                    nv_rs_rmapi_unmap_pci_dma(lease);
+                    if (gpu_dma_quiesced)
+                        nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);
+                }
+                nv_rs_pci_put(lease);
+            }
         }
-    }
 #endif
+    }
     {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 

@@ -269,22 +269,51 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
 - **Status:** Open. Tested with simulated registers only.
 
-### SD-323: An OS descriptor of user I/O memory is refused with NOT_SUPPORTED
+### SD-323: OS-descriptor peer PCIe I/O memory import requires a cooperative BAR provider
 
 - **Stock:** `RmCreateOsDescriptor` (620.85.02 `escape.c:165-179`) asks `os_lookup_user_io_memory`
   (`os-mlock.c:165-215`) when `os_lock_user_pages` cannot pin the range. A range in one `VM_IO` or `VM_PFNMAP`
   mapping whose PFNs are contiguous and have no `struct page` becomes an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` of
-  type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`; any other range is refused with `NV_ERR_INVALID_ADDRESS`.
-- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` asks the same VMA question before the node mutex is taken
-  (`nv_rs_rmapi_os_lookup_user_io`). A range outside such a mapping gets stock's `NV_ERR_INVALID_ADDRESS`. A range in
-  one is refused with `NV_ERR_NOT_SUPPORTED`, without following its PFNs, and no object is made.
-- **Why:** This driver does not build objects over I/O memory of a process.
-- **Stock's likely reason:** Guess: lets a process hand device memory it has mapped (another device's BAR) to the GPU.
-- **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterIoMemory`, or another OS-descriptor import of a
-  device mapping, fails with `cudaErrorNotSupported` where stock succeeds.
-- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_lookup_user_io`, its call in `nv_rs_rmapi_ioctl`),
-  `src/nvidia/src/rmapi/node.rs` (`alloc_os_descriptor`), `src/nvidia/kernel/rmapi_memory.rs` (`lookup_user_io`).
-- **Status:** Open.
+  type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY` without requiring a peer provider revocation contract; any other range
+  is refused with `NV_ERR_INVALID_ADDRESS`.
+- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` (`0x27`, class `0x71`) and `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a` fn 27,
+  `NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR`) fast-reject `VM_IO | VM_PFNMAP` VMAs before host-RAM pin-budget charging or
+  `struct page *` allocation, then validate the contiguous non-RAM PFN span in `nv_rs_rmapi_os_lookup_user_io`
+  (`follow_pfnmap_start` on 6.12+, `follow_pte` on 5.15–6.11, read-only `follow_pfn` fallback). A range backed by a
+  registered cooperative BAR provider (`kernel-open/nvidia/io_mem_provider.h`:
+  `nv_rs_io_mem_provider_register`, `nv_rs_io_mem_provider_revoke`, `nv_rs_io_mem_provider_wait_drained_timeout`,
+  `nv_rs_io_mem_provider_unregister`) is imported as `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`, routed via
+  `pci_p2pdma_distance` + ACS checks (bus-direct under a common switch without ACS redirect, or `dma_map_resource`
+  through the host bridge / IOMMU), mapped uncached (`VOL = 1`, `SYS_COH`, `DEVICE_READ_ONLY` enforced across native
+  RM, GSP-RM, and integrated UVM), refused for CPU `MAP_MEMORY` (`0x4e`), `EXPORT_OBJECT_TO_FD` (`0x3d05`),
+  Memory Mapper (`0x00fe`), and the optional UVM bridge (`NV_ERR_NOT_SUPPORTED`), and revoked synchronously via
+  `mmu_interval_notifier` or `nv_rs_io_mem_provider_revoke`.
+  Uncooperative `VM_IO | VM_PFNMAP` mappings (such as raw sysfs `resourceN` without a registered provider) still
+  fail closed with `NV_ERR_NOT_SUPPORTED`; ranges outside a valid single `VM_IO | VM_PFNMAP` mapping return stock's
+  `NV_ERR_INVALID_ADDRESS`. If a GPU fails to confirm TLB invalidation on teardown, writable PTEs are cleared and
+  UVM PDB detach/quarantine is attempted while the DMA mapping and provider lease remain retained
+  (`RETAINED_PENDING`, `nv_rs_io_mem_provider_revoke` returning `-EBUSY`) until a live retry succeeds or confirmed
+  GPU DMA quiescence retires the GPU (matching HMM SD-269).
+- **Why:** A `file` or `pci_dev` reference alone cannot stop a peer driver from disabling BAR decode, resetting, or
+  reassigning BAR resources while a GPU still has live translations; requiring an explicit cooperative provider
+  (`io_mem_provider.h`) gives downstream peer drivers (such as an NVMe CMB/doorbell provider) an explicit acquire,
+  revoke, and drain contract aligned with Linux PCI P2P lifetime rules.
+- **Stock's likely reason:** Stock permits importing uncooperative raw BAR mappings on x86/Linux without an
+  in-kernel peer revocation contract (gated by `CAP_SYS_ADMIN` or `peerMappingOverride`).
+- **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterMapped | cudaHostRegisterIoMemory` fails with
+  `cudaErrorNotSupported` on a raw sysfs `resourceN` or uncooperative BAR mapping whose owner has not registered
+  its extent via `kernel-open/nvidia/io_mem_provider.h`.
+- **Code:** `kernel-open/nvidia/io_mem_provider.h`, `kernel-open/nvidia/rmapi_node.c`
+  (`nv_rs_rmapi_os_lock_user_pages`, `nv_rs_rmapi_os_lookup_user_io`, `nv_rs_io_mem_provider_*`,
+  `nv_rs_io_mem_mni_invalidate`, `nv_rs_rmapi_revoke_io_owner`, `nv_rs_rmapi_io_dma_ensure_locked`,
+  `nv_rs_rmapi_gpu_io_quiesced_{locked,unlocked}`), `kernel-open/nvidia/pci_driver.c`,
+  `kernel-open/nvidia/uvm_node.c`, `src/nvidia/src/rmapi/{memory,gpu,node,system}.rs`,
+  `src/nvidia/kernel/{rmapi_node,rmapi_memory,rmapi_engine,gsp_route,uvm_node,uvm_interface_ffi}.rs`.
+- **Status:** Open. Verified offline via the stock R580 binary oracle (`check_rmapi_memory_binary.py --io-memory`),
+  Rust core/UVM/RM unit suites, host C probes (4 KiB and 64 KiB `PAGE_SHIFT`, ASan+UBSan GCC/Clang), Linux 7.4.0 /
+  6.8 / 5.15 module builds and codegen gates, and QEMU TCG direct + `--iommu` guest boots using a cooperative
+  `ivshmem-plain` BAR provider over `nv_rs_io_mem_provider_*`; not yet validated on physical NVIDIA GPU + physical
+  peer PCIe endpoint hardware with real CUDA workloads.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 

@@ -4739,6 +4739,7 @@ fn userd_frames_outlive_their_memory_object() {
 fn read_only_user_pages_never_get_a_writable_dma_map() {
     const RO_PAGES: u32 = 0x5c00_0071;
     const RW_PAGES: u32 = 0x5c00_0072;
+    const DEVICE_RO: u32 = 0x5c00_0073;
     let mut world = World::new();
     world.os.user_pages = true;
     let os_desc = |world: &mut World, handle: u32, flags: u32| {
@@ -4758,6 +4759,18 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
     };
     assert_eq!(os_desc(&mut world, RO_PAGES, 0x20_0000), 0); // USER_READ_ONLY
     assert_eq!(os_desc(&mut world, RW_PAGES, 0), 0);
+    assert_eq!(os_desc(&mut world, DEVICE_RO, 0x40_0000), 0);
+    let obj = world
+        .node
+        .classes
+        .memory
+        .find(world.client, DEVICE_RO)
+        .unwrap();
+    assert!(matches!(
+        obj.backing,
+        Backing::UserPages { writable: true, .. }
+    ));
+    assert!(obj.device_read_only);
     assert!(matches!(
         world
             .node
@@ -4790,6 +4803,11 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
     assert!(world.engine.take().is_empty());
     // READ_ONLY is accepted, and the PTEs are read-only.
     assert_eq!(map(&mut world, RO_PAGES, 1), 0);
+    let log = world.engine.take();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].starts_with("map-default-sysmem ") && log[0].ends_with(" ro=1"));
+    // A CPU-writable pin with device-only protection also maps read-only on default access.
+    assert_eq!(map(&mut world, DEVICE_RO, 0), 0);
     let log = world.engine.take();
     assert_eq!(log.len(), 1);
     assert!(log[0].starts_with("map-default-sysmem ") && log[0].ends_with(" ro=1"));
@@ -4836,6 +4854,17 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
     &src[start..start + len]
 }
 
+fn ga10x_sysmem_arms(map: &str) -> [&str; 3] {
+    let (_, system) = map.split_once("Backing::System {").unwrap();
+    let (system, pages) = system.split_once("Backing::UserPages {").unwrap();
+    let (pages, io) = pages.split_once("Backing::IoMemory {").unwrap();
+    [
+        system,
+        pages,
+        io.split_once("_ => return Ok(false)").unwrap().0,
+    ]
+}
+
 #[test]
 fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let route = include_str!("../../kernel/gsp_route.rs");
@@ -4850,8 +4879,13 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     )));
     assert_eq!(prepare.matches("usable_on_gpu(&mem,").count(), 1);
     let map = fn_body(route, "map_dma_ga10x");
-    let (_, system) = map.split_once("Backing::System {").unwrap();
-    let (system, user_pages) = system.split_once("Backing::UserPages {").unwrap();
+    let [system, user_pages, io] = ga10x_sysmem_arms(map);
+    assert_eq!(
+        io.matches("nv_rs_rmapi_os_dma_single_seg(g.gpu_id, token,")
+            .count(),
+        1
+    );
+    assert!(!io.contains("nv_rs_rmapi_os_page_dma"));
     for arm in [system, user_pages] {
         assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
@@ -4859,9 +4893,11 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let rmapi = include_str!("../../kernel/rmapi_node.rs");
     let lookup = fn_body(rmapi, "lookup_memory");
     let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
-    let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
+    let (lookup_user, lookup_io) = lookup_user.split_once("Backing::IoMemory {").unwrap();
+    let lookup_io = lookup_io.split_once("Backing::Video").unwrap().0;
     assert!(lookup_user.contains("gpu_cacheable"));
-    assert!(lookup_user.contains("(false, pages, pte_kind, !writable, gpu_cacheable)"));
+    assert!(lookup_user.contains("(false, false, pages, pte_kind, !writable, gpu_cacheable)"));
+    assert!(lookup_io.contains("(false, true, token, pte_kind, !writable, false)"));
 }
 
 #[test]
@@ -4875,7 +4911,7 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
     assert!(alloc.contains("zero_granted_video("));
 }
 
-/// Text check of the kernel call sites (kernel/* has no host test runner): the GA10x DMA map
+/// Text check of the kernel call sites. The GA10x DMA map
 /// path, shared by `0x57` post and the `0x00fe` MAP op, uses the read-only decision and passes
 /// it to the PTE writer; the PTE writer sets bit 6 for it.
 #[test]
@@ -4889,11 +4925,23 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let map = fn_body(route, "map_dma_ga10x");
     let map_flat = flat(map);
     assert!(map_flat.contains("space, access_ro, .. } = *map;"));
-    assert!(map_flat.contains(concat!(
-        "let eff_ro = read_only || shared || access_ro || ",
-        "node.classes.rusd.is_buffer(mem.gpu, pages);"
-    )));
-    assert!(map.contains("read_only || access_ro,"));
+    let [system, pages, io] = ga10x_sysmem_arms(map);
+    assert!(flat(system).contains("|| shared || node.classes.rusd.is_buffer(mem.gpu, pages)"));
+    for arm in [system, pages] {
+        let arm = flat(arm);
+        let (before, writer) = arm.split_once("map4k_range_sysmem_flags_tracked(").unwrap();
+        assert!(before.contains("memory::dma_map_effective_read_only(&mem, read_only, access_ro)"));
+        assert!(writer.contains("dmas, kind, eff_ro, volatile,"));
+    }
+    let io_flat = flat(io);
+    let (io_before, io_writer) = io_flat
+        .split_once("map4k_range_sysmem_contig_flags_tracked(")
+        .unwrap();
+    assert!(io_before.contains("memory::dma_map_effective_read_only(&mem, read_only, access_ro)"));
+    assert!(io_writer.contains("dma_base, pages_n, kind, eff_ro, true,"));
+    let replay = fn_body(route, "rewrite_dma_maps");
+    assert!(replay.contains("dma_map_read_only(&mem.backing, made.flags)"));
+    assert!(replay.contains("map_dma_ga10x(node, g, &map, handle, made.flags,"));
     for caller in ["exec_mm_map", "post_map_memory_dma"] {
         let body = fn_body(route, caller);
         assert!(body.contains("prepare_ga10x_dma_map(") && body.contains("map_dma_ga10x("));
@@ -4901,6 +4949,7 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     assert!(fn_body(route, "exec_mm_op").contains("exec_mm_map("));
     let mem = include_str!("../../kernel/ga10x_mem.rs");
     assert!(fn_body(mem, "map4k_range_sysmem_flags_tracked").contains("flags |= 1 << 6;"));
+    assert!(fn_body(mem, "map4k_range_contig_flags_tracked").contains("flags |= PTE_READ_ONLY;"));
     let engine = include_str!("../../kernel/rmapi_engine.rs");
     let native = fn_body(engine, "map_rm_default_sysmem");
     assert!(native.contains("page_count, read_only, true, false,"));
