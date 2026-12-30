@@ -4911,7 +4911,7 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
     assert!(alloc.contains("zero_granted_video("));
 }
 
-/// Text check of the kernel call sites. The GA10x DMA map
+/// Text check of the kernel call sites (kernel/* has no host test runner): the GA10x DMA map
 /// path, shared by `0x57` post and the `0x00fe` MAP op, uses the read-only decision and passes
 /// it to the PTE writer; the PTE writer sets bit 6 for it.
 #[test]

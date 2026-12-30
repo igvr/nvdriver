@@ -1402,7 +1402,7 @@ struct nv_rs_io_mem_provider {
     bool revoke_in_progress;          /* nv_rs_io_mem_provider_lock: serializes revoke() */
     u64 activating;                   /* imports awaiting publication or abort cleanup */
     u64 leases;                       /* imports outstanding through callback completion */
-    u64 revoke_seq;                   /* nv_rs_io_mem_provider_lock: O(N) owner-list scans */
+    u64 revoke_seq;                   /* nv_rs_io_mem_provider_lock: pass stamp for owner-list scans */
     struct nv_rs_io_mem_provider_ops ops;
     void *priv;
     wait_queue_head_t drain_wq;
@@ -1636,8 +1636,7 @@ enum nv_rs_io_provider_scan_mode {
     NV_RS_IO_SCAN_DRAINED = 2,
 };
 
-/* Collect up to `cap` matching owners from `provider->owners` in O(N) total time across
- * batches. Caller holds `provider->revoke_in_progress`, so `pass` is exclusive to it. */
+/* Collect up to `cap` unvisited owners matching `mode`; caller holds `provider->revoke_in_progress`. */
 static size_t nv_rs_io_mem_provider_next_batch(struct nv_rs_io_mem_provider *provider,
                                                u64 pass,
                                                enum nv_rs_io_provider_scan_mode mode,
@@ -1686,9 +1685,7 @@ static size_t nv_rs_io_mem_provider_next_batch(struct nv_rs_io_mem_provider *pro
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc);
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge);
 
-/* Caller holds nv_rs_rmapi_lock and (outside EDU) nv_rs_uvm_lock.
- * Re-validates RETAINED_PENDING + retained_alloc under nv_rs_rmapi_alloc_lock so a
- * concurrent retirement cannot cause a stale-alloc UAF. */
+/* Caller holds nv_rs_rmapi_lock and (outside EDU) nv_rs_uvm_lock. */
 static bool nv_rs_io_mem_try_retire_locked(struct nv_rs_io_mem_owner *owner,
                                            u32 gpu_id, bool hardware_quiesced,
                                            struct nv_rs_rmapi_alloc **destroy_alloc_out,
@@ -6498,9 +6495,8 @@ static bool nv_rs_pfn_has_page_backing(unsigned long pfn)
 }
 
 /* Validate up to `max_pages` contiguous non-RAM host pages starting at `address`.
- * On 6.12+ (`follow_pfnmap_start`), honors `args.addr_mask` to skip huge PMD/PUD
- * PFNMAP entries in O(1) page-table walks. On 5.15/6.8 (`follow_pte`), scans all
- * remaining entries in the locked PTE page (up to one PMD) under a single PTL lock. */
+ * Uses `args.addr_mask` for huge PFNMAP spans on 6.12+, or scans through the locked
+ * PTE page to the PMD boundary under one PTL lock on 5.15-6.11. */
 static int nv_rs_follow_pfn_span(struct vm_area_struct *vma, unsigned long address,
                                  u64 max_pages, bool writable, bool check_expected,
                                  u64 expected_pfn, unsigned long *pfn_out,
@@ -6511,7 +6507,10 @@ static int nv_rs_follow_pfn_span(struct vm_area_struct *vma, unsigned long addre
         .vma = vma,
         .address = address,
     };
-    unsigned long pfn, inv_mask;
+    unsigned long pfn;
+#ifdef NV_RS_HAVE_FOLLOW_PFNMAP_ADDR_MASK
+    unsigned long inv_mask;
+#endif
     u64 span_pages = 1, k;
     int rc;
 
@@ -6523,6 +6522,7 @@ static int nv_rs_follow_pfn_span(struct vm_area_struct *vma, unsigned long addre
         return -EACCES;
     }
     pfn = args.pfn;
+#ifdef NV_RS_HAVE_FOLLOW_PFNMAP_ADDR_MASK
     inv_mask = ~args.addr_mask;
     if (inv_mask >= (PAGE_SIZE - 1) && (inv_mask & (inv_mask + 1)) == 0) {
         unsigned long rem_in_entry = inv_mask - (address & inv_mask);
@@ -6530,6 +6530,7 @@ static int nv_rs_follow_pfn_span(struct vm_area_struct *vma, unsigned long addre
 
         span_pages = min(max_pages, entry_pages);
     }
+#endif
     follow_pfnmap_end(&args);
     if (check_expected && (u64)pfn != expected_pfn)
         return -EINVAL;
@@ -7085,8 +7086,8 @@ static void nv_rs_rmapi_revoke_io_owner(struct nv_rs_io_mem_owner *owner, bool h
 }
 
 /* The caller holds the RM lock and, outside the EDU guest, the UVM lock. A live
- * retry (gpu_id == 0 and hardware_quiesced == false) checks all GPUs. Rotating
- * visited owners to the tail with a pass stamp keeps scanning strictly O(M). */
+ * retry (gpu_id == 0 and hardware_quiesced == false) checks all GPUs. Rotate
+ * visited owners to the tail with a pass stamp so each entry is checked once per pass. */
 void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced)
 {
     u64 pass = 0;
@@ -7245,31 +7246,22 @@ static const struct mmu_interval_notifier_ops nv_rs_io_mem_mni_ops = {
 };
 #endif
 
-/* Import a contiguous range in a file's registered PCIe BAR extent (stock divergence SD-323).
- * RM counts 4 KiB GPU pages. The VMA walk uses whole host pages. A valid I/O mapping without
- * a matching cooperative provider returns NOT_SUPPORTED.
+/* Import a contiguous range in a file's registered PCIe BAR extent (stock 620.85.02
+ * os-mlock.c:165-215 / escape.c:165-179; stock divergence SD-323). RM counts 4 KiB GPU
+ * pages while the VMA walk uses whole host pages. A valid single VM_IO | VM_PFNMAP
+ * mapping without a matching cooperative BAR provider (such as raw sysfs resourceN or
+ * non-PCI MMIO) remains refused with NOT_SUPPORTED; anything outside one returns stock's
+ * NV_ERR_INVALID_ADDRESS.
  *
  * Call before taking nv_rs_rmapi_lock. Fault and mmap handlers can take the node
  * lock while holding mmap_lock. */
 u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *token_out)
 {
-#if !IS_ENABLED(CONFIG_MMU_NOTIFIER)
-    (void)address;
-    (void)count;
-    (void)writable;
-    (void)token_out;
-    return NV_RS_STATUS_NOT_SUPPORTED;
-#else
     struct mm_struct *mm = current->mm;
     unsigned long start = (unsigned long)address;
-    unsigned long seq;
-    u64 base_phys = 0, verified_phys = 0, length, host_count, tok = 0;
-    struct file *io_file = NULL, *verified_file = NULL;
-    struct nv_rs_io_mem_provider *prov = NULL, *cand;
-    struct nv_rs_rmapi_alloc *alloc = NULL;
-    struct nv_rs_io_mem_owner *owner = NULL;
-    bool same_file, published = false, found_prov = false;
-    u32 status, abort_status = NV_RS_STATUS_INVALID_ADDRESS;
+    u64 base_phys = 0, length, host_count;
+    struct file *io_file = NULL;
+    u32 status;
 
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
@@ -7287,7 +7279,6 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         return NV_RS_STATUS_INVALID_ADDRESS;
     host_count = length >> PAGE_SHIFT;
 
-    /* Find the file and first PFN before acquiring a lease. */
     mmap_read_lock(mm);
     status = nv_rs_io_mem_walk_vma_locked(mm, start, host_count, writable, true,
                                           &base_phys, &io_file);
@@ -7300,165 +7291,178 @@ u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count, bool writable, u64 *to
         fput(io_file);
         return NV_RS_STATUS_INVALID_ADDRESS;
     }
-
-    /* The same file may have several extents. Require one to cover the full range.
-     * Keep PCIe config reads outside nv_rs_io_mem_provider_lock and nv_rs_rmapi_alloc_lock. */
-    mutex_lock(&nv_rs_io_mem_provider_lock);
-    hash_for_each_possible(nv_rs_io_mem_provider_ht, cand, hash_node, (unsigned long)io_file) {
-        if (cand->file != io_file || cand->revoking)
-            continue;
-        if (base_phys < cand->phys_start ||
-            base_phys - cand->phys_start >= cand->length ||
-            length > cand->length - (base_phys - cand->phys_start))
-            continue;
-        found_prov = true;
-        if (writable && !cand->writable)
-            break;
-        if (cand->ops.owner && !try_module_get(cand->ops.owner))
-            break;
-        kref_get(&cand->ref);
-        cand->activating++;
-        cand->leases++;
-        prov = cand;
-        break;
-    }
-    mutex_unlock(&nv_rs_io_mem_provider_lock);
-    if (!prov) {
-        fput(io_file);
-        return found_prov ? NV_RS_STATUS_INVALID_ADDRESS : NV_RS_STATUS_NOT_SUPPORTED;
-    }
-
-    /* Validate BAR decode and call the provider outside the mmap and provider locks. */
-    if (!nv_rs_peer_pci_bar_active(prov->pdev, prov->bar, prov->bar_start, prov->bar_len) ||
-        (prov->ops.acquire &&
-         prov->ops.acquire(prov->priv, base_phys - prov->bar_start, length, writable) != 0)) {
-        status = NV_RS_STATUS_INVALID_ADDRESS;
-        goto err_drop_provider_lease;
-    }
-
-    owner = kzalloc(sizeof(*owner), GFP_KERNEL);
-    if (!owner) {
-        status = NV_RS_STATUS_NO_MEMORY;
-        goto err_release_lease_direct;
-    }
-    /* Reserve one reference for the allocation and one for the notifier and lease. */
-    kref_init(&owner->ref);
-    kref_get(&owner->ref);
-    owner->provider = prov;
-    owner->phys = base_phys;
-    owner->bytes = length;
-    owner->bar = prov->bar;
-    owner->bar_start = prov->bar_start;
-    owner->bar_len = prov->bar_len;
-    owner->lease_held = true;
-    INIT_LIST_HEAD(&owner->provider_node);
-    INIT_LIST_HEAD(&owner->pending_node);
-    init_waitqueue_head(&owner->revoke_wq);
-    INIT_WORK(&owner->revoke_work, nv_rs_io_mem_revoke_work_fn);
-    INIT_WORK(&owner->release_work, nv_rs_io_mem_release_work_fn);
-
-    alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL_ACCOUNT);
-    if (!alloc) {
-        kfree(owner);
-        status = NV_RS_STATUS_NO_MEMORY;
-        goto err_release_lease_direct;
-    }
-    alloc->count = count;
-    alloc->user_pinned = true;
-    alloc->contiguous = true;
-    alloc->writable = writable;
-    alloc->io_owner = owner;
-
-    /* Arm the notifier before walking the full range. An invalidation during
-     * ACTIVATING prevents publication and leaves cleanup to this thread. */
-    mmgrab(mm);
-    owner->mm = mm;
-    if (mmu_interval_notifier_insert(&owner->notifier, mm, start, (unsigned long)length,
-                                     &nv_rs_io_mem_mni_ops) != 0) {
-        fput(io_file);
-        abort_status = NV_RS_STATUS_NO_MEMORY;
-        goto err_cleanup_owner;
-    }
-    seq = mmu_interval_read_begin(&owner->notifier);
-
-    /* Recheck the file and physical base because the first walk dropped mmap_lock. */
-    mmap_read_lock(mm);
-    status = nv_rs_io_mem_walk_vma_locked(mm, start, host_count, writable, false,
-                                          &verified_phys, &verified_file);
-    mmap_read_unlock(mm);
-    same_file = (verified_file == io_file);
-    if (verified_file)
-        fput(verified_file);
-
-    /* Verify BAR decode outside nv_rs_io_mem_provider_lock and nv_rs_rmapi_alloc_lock
-     * before publishing under the locks that serialize revocation and MMU invalidation. */
+#if !IS_ENABLED(CONFIG_MMU_NOTIFIER)
+    fput(io_file);
+    return NV_RS_STATUS_NOT_SUPPORTED;
+#else
     {
-        bool bar_active = !status && verified_phys == base_phys && same_file &&
-            nv_rs_peer_pci_bar_active(prov->pdev, prov->bar, prov->bar_start, prov->bar_len);
+        unsigned long seq;
+        u64 verified_phys = 0, tok = 0;
+        struct file *verified_file = NULL;
+        struct nv_rs_io_mem_provider *prov = NULL, *cand;
+        struct nv_rs_rmapi_alloc *alloc = NULL;
+        struct nv_rs_io_mem_owner *owner = NULL;
+        bool same_file, published = false, found_prov = false;
+        u32 abort_status = NV_RS_STATUS_INVALID_ADDRESS;
 
+        /* Keep PCIe config reads outside nv_rs_io_mem_provider_lock and nv_rs_rmapi_alloc_lock. */
         mutex_lock(&nv_rs_io_mem_provider_lock);
-        mutex_lock(&nv_rs_rmapi_alloc_lock);
-        if (bar_active && !prov->revoking && !owner->revoked &&
-            !mmu_interval_read_retry(&owner->notifier, seq)) {
-            if (!nv_rs_alloc_reg_insert(alloc, count, 0, 0, true, &tok)) {
-                abort_status = NV_RS_STATUS_NO_MEMORY;
-            } else if (nv_rs_io_owner_publish(&owner->state, owner->revoked)) {
-                alloc->token = tok;
-                owner->token = tok;
-                WRITE_ONCE(owner->notifier_registered, true);
-                list_add_tail(&owner->provider_node, &prov->owners);
-                prov->activating--;
-                if (prov->activating == 0)
-                    wake_up_all(&prov->drain_wq);
-                published = true;
-            } else {
-                void *dropped = NULL;
-                u64 charge = 0;
-
-                (void)nv_rs_alloc_reg_mark_freed_and_put(tok, &dropped, &charge);
-            }
+        hash_for_each_possible(nv_rs_io_mem_provider_ht, cand, hash_node, (unsigned long)io_file) {
+            if (cand->file != io_file || cand->revoking)
+                continue;
+            if (base_phys < cand->phys_start ||
+                base_phys - cand->phys_start >= cand->length ||
+                length > cand->length - (base_phys - cand->phys_start))
+                continue;
+            found_prov = true;
+            if (writable && !cand->writable)
+                break;
+            if (cand->ops.owner && !try_module_get(cand->ops.owner))
+                break;
+            kref_get(&cand->ref);
+            cand->activating++;
+            cand->leases++;
+            prov = cand;
+            break;
         }
-        if (!published) {
-            nv_rs_io_owner_abort_activation(&owner->state);
-            wake_up_all(&owner->revoke_wq);
-        }
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         mutex_unlock(&nv_rs_io_mem_provider_lock);
+        if (!prov) {
+            fput(io_file);
+            return found_prov ? NV_RS_STATUS_INVALID_ADDRESS : NV_RS_STATUS_NOT_SUPPORTED;
+        }
+
+        /* Validate BAR decode and call the provider outside the mmap and provider locks. */
+        if (!nv_rs_peer_pci_bar_active(prov->pdev, prov->bar, prov->bar_start, prov->bar_len) ||
+            (prov->ops.acquire &&
+             prov->ops.acquire(prov->priv, base_phys - prov->bar_start, length, writable) != 0)) {
+            status = NV_RS_STATUS_INVALID_ADDRESS;
+            goto err_drop_provider_lease;
+        }
+
+        owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+        if (!owner) {
+            status = NV_RS_STATUS_NO_MEMORY;
+            goto err_release_lease_direct;
+        }
+        /* Reserve one reference for the allocation and one for the notifier and lease. */
+        kref_init(&owner->ref);
+        kref_get(&owner->ref);
+        owner->provider = prov;
+        owner->phys = base_phys;
+        owner->bytes = length;
+        owner->bar = prov->bar;
+        owner->bar_start = prov->bar_start;
+        owner->bar_len = prov->bar_len;
+        owner->lease_held = true;
+        INIT_LIST_HEAD(&owner->provider_node);
+        INIT_LIST_HEAD(&owner->pending_node);
+        init_waitqueue_head(&owner->revoke_wq);
+        INIT_WORK(&owner->revoke_work, nv_rs_io_mem_revoke_work_fn);
+        INIT_WORK(&owner->release_work, nv_rs_io_mem_release_work_fn);
+
+        alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL_ACCOUNT);
+        if (!alloc) {
+            kfree(owner);
+            status = NV_RS_STATUS_NO_MEMORY;
+            goto err_release_lease_direct;
+        }
+        alloc->count = count;
+        alloc->user_pinned = true;
+        alloc->contiguous = true;
+        alloc->writable = writable;
+        alloc->io_owner = owner;
+
+        /* Arm the notifier before walking the full range. An invalidation during
+         * ACTIVATING prevents publication and leaves cleanup to this thread. */
+        mmgrab(mm);
+        owner->mm = mm;
+        if (mmu_interval_notifier_insert(&owner->notifier, mm, start, (unsigned long)length,
+                                         &nv_rs_io_mem_mni_ops) != 0) {
+            fput(io_file);
+            abort_status = NV_RS_STATUS_NO_MEMORY;
+            goto err_cleanup_owner;
+        }
+        seq = mmu_interval_read_begin(&owner->notifier);
+
+        /* Recheck the file and physical base because the first walk dropped mmap_lock. */
+        mmap_read_lock(mm);
+        status = nv_rs_io_mem_walk_vma_locked(mm, start, host_count, writable, false,
+                                              &verified_phys, &verified_file);
+        mmap_read_unlock(mm);
+        same_file = (verified_file == io_file);
+        if (verified_file)
+            fput(verified_file);
+
+        /* Verify BAR decode outside nv_rs_io_mem_provider_lock and nv_rs_rmapi_alloc_lock
+         * before publishing under the locks that serialize revocation and MMU invalidation. */
+        {
+            bool bar_active = !status && verified_phys == base_phys && same_file &&
+                nv_rs_peer_pci_bar_active(prov->pdev, prov->bar, prov->bar_start, prov->bar_len);
+
+            mutex_lock(&nv_rs_io_mem_provider_lock);
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            if (bar_active && !prov->revoking && !owner->revoked &&
+                !mmu_interval_read_retry(&owner->notifier, seq)) {
+                if (!nv_rs_alloc_reg_insert(alloc, count, 0, 0, true, &tok)) {
+                    abort_status = NV_RS_STATUS_NO_MEMORY;
+                } else if (nv_rs_io_owner_publish(&owner->state, owner->revoked)) {
+                    alloc->token = tok;
+                    owner->token = tok;
+                    WRITE_ONCE(owner->notifier_registered, true);
+                    list_add_tail(&owner->provider_node, &prov->owners);
+                    prov->activating--;
+                    if (prov->activating == 0)
+                        wake_up_all(&prov->drain_wq);
+                    published = true;
+                } else {
+                    void *dropped = NULL;
+                    u64 charge = 0;
+
+                    (void)nv_rs_alloc_reg_mark_freed_and_put(tok, &dropped, &charge);
+                }
+            }
+            if (!published) {
+                nv_rs_io_owner_abort_activation(&owner->state);
+                wake_up_all(&owner->revoke_wq);
+            }
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            mutex_unlock(&nv_rs_io_mem_provider_lock);
+        }
+        fput(io_file);
+
+        if (!published) {
+            /* Wait for any invalidation callback to return before freeing the unpublished owner. */
+            mmu_interval_notifier_remove(&owner->notifier);
+            goto err_cleanup_owner;
+        }
+
+        *token_out = tok;
+        return 0;
+
+    err_cleanup_owner:
+        mmdrop(owner->mm);
+        owner->mm = NULL;
+        nv_rs_io_mem_release_lease_once(owner, true);
+        kvfree(alloc);
+        kfree(owner);
+        return abort_status;
+
+    err_release_lease_direct:
+        if (prov->ops.release)
+            prov->ops.release(prov->priv);
+    err_drop_provider_lease:
+        mutex_lock(&nv_rs_io_mem_provider_lock);
+        prov->activating--;
+        prov->leases--;
+        if (prov->activating == 0 || prov->leases == 0)
+            wake_up_all(&prov->drain_wq);
+        mutex_unlock(&nv_rs_io_mem_provider_lock);
+        if (prov->ops.owner)
+            module_put(prov->ops.owner);
+        kref_put(&prov->ref, nv_rs_io_mem_provider_free);
+        fput(io_file);
+        return status;
     }
-    fput(io_file);
-
-    if (!published) {
-        /* Wait for any invalidation callback to return before freeing the unpublished owner. */
-        mmu_interval_notifier_remove(&owner->notifier);
-        goto err_cleanup_owner;
-    }
-
-    *token_out = tok;
-    return 0;
-
-err_cleanup_owner:
-    mmdrop(owner->mm);
-    owner->mm = NULL;
-    nv_rs_io_mem_release_lease_once(owner, true);
-    kvfree(alloc);
-    kfree(owner);
-    return abort_status;
-
-err_release_lease_direct:
-    if (prov->ops.release)
-        prov->ops.release(prov->priv);
-err_drop_provider_lease:
-    mutex_lock(&nv_rs_io_mem_provider_lock);
-    prov->activating--;
-    prov->leases--;
-    if (prov->activating == 0 || prov->leases == 0)
-        wake_up_all(&prov->drain_wq);
-    mutex_unlock(&nv_rs_io_mem_provider_lock);
-    if (prov->ops.owner)
-        module_put(prov->ops.owner);
-    kref_put(&prov->ref, nv_rs_io_mem_provider_free);
-    fput(io_file);
-    return status;
 #endif
 }
 
@@ -7506,26 +7510,37 @@ static int nv_rs_pci_acs_redirects(struct pci_dev *dev)
     return (ctrl & (PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_UF)) ? 1 : 0;
 }
 
-/* Require both the driver policy and pci_p2pdma_distance() to allow the route.
- * A direct path uses the PCI bus address. A path through the host bridge needs
- * dma_map_resource() for any IOMMU translation. */
+/* Route peer BAR DMA through either a direct switch bus address or the host bridge
+ * (dma_map_resource()). Honors force_p2p and NVreg_GrdmaPciTopoCheckOverride (0 = warn
+ * and allow unverified host-bridge paths as in dmabuf_p2p.c SD-45, 1 = allow silently,
+ * 2 = refuse all). */
 static enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev *peer_pdev,
                                                          struct pci_dev *gpu_pdev)
 {
     struct pci_dev *a_chain[16], *b_chain[16];
     struct pci_dev *a, *b, *br, *common = NULL;
+    unsigned int topo_override = nv_rs_dmabuf_topo_check_override();
     int a_len = 0, b_len = 0, ai, bi, i, acs;
 
     if ((force_p2p & 0x11u) == 0)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
     if (!peer_pdev || !gpu_pdev || peer_pdev == gpu_pdev)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
-#if IS_ENABLED(CONFIG_PCI_P2PDMA)
-    if (pci_p2pdma_distance(peer_pdev, &gpu_pdev->dev, false) < 0)
+    if (topo_override == 2)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
-#else
-    return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
+    if (topo_override != 1) {
+        bool in_vm = false;
+#if defined(CONFIG_X86)
+        /* A virtual machine does not show the real topology. */
+        in_vm = boot_cpu_has(X86_FEATURE_HYPERVISOR);
 #endif
+        /* Without CONFIG_PCI_P2PDMA the kernel has no list, and its stub always says no. */
+        if (!in_vm && IS_ENABLED(CONFIG_PCI_P2PDMA) &&
+            pci_p2pdma_distance(peer_pdev, &gpu_pdev->dev, false) < 0)
+            dev_warn_ratelimited(&gpu_pdev->dev,
+                                 "io-memory: the kernel does not list the PCIe path to %s as safe for peer-to-peer DMA: if data is wrong or missing, this is the likely cause (NVreg_GrdmaPciTopoCheckOverride=1 silences this)\n",
+                                 dev_name(&peer_pdev->dev));
+    }
     if (!peer_pdev->bus || !gpu_pdev->bus ||
         pci_domain_nr(peer_pdev->bus) != pci_domain_nr(gpu_pdev->bus))
         return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
@@ -7555,7 +7570,6 @@ static enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev *peer_pd
     if (!common)
         return NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE;
 
-    /* Collect all bridges and endpoints whose ACS controls must allow direct peer traffic. */
     {
         struct pci_dev *checks[34];
         int nchecks = 0;
@@ -7670,11 +7684,9 @@ static u32 nv_rs_rmapi_io_dma_ensure_locked(struct nv_rs_rmapi_alloc **alloc_ino
     expected_bus = (u64)bus_base + (phys - bar_start);
 
     if (domain == NV_RS_P2P_DOMAIN_BUS_ADDR) {
-        /* A direct peer transfer uses the bus address without an IOMMU mapping. */
         dma = (dma_addr_t)expected_bus;
         bus_direct = true;
     } else {
-        /* The DMA API supplies the address for a route through the host bridge. */
         dma = dma_map_resource(dev, (phys_addr_t)phys, (size_t)map_bytes, dir,
                                DMA_ATTR_SKIP_CPU_SYNC);
         if (dma_mapping_error(dev, dma)) {
@@ -7682,8 +7694,12 @@ static u32 nv_rs_rmapi_io_dma_ensure_locked(struct nv_rs_rmapi_alloc **alloc_ino
             goto err_unlocked_no_dma;
         }
         bus_direct = false;
-        /* Without a translating IOMMU, verify dma-direct agrees with the PCI bus address. */
-        if (!nv_rs_dev_has_translating_iommu(dev) && (u64)dma != expected_bus) {
+        /* Without a translating IOMMU on the same PCI domain, verify dma-direct agrees
+         * with the peer's PCI bus address. Cross-domain routes (e.g. Intel VMD) rely on
+         * dma_map_resource() to translate the host physical address into the GPU's domain. */
+        if (peer_pdev->bus && to_pci_dev(dev)->bus &&
+            pci_domain_nr(peer_pdev->bus) == pci_domain_nr(to_pci_dev(dev)->bus) &&
+            !nv_rs_dev_has_translating_iommu(dev) && (u64)dma != expected_bus) {
             rc = NV_RS_STATUS_NOT_SUPPORTED;
             goto err_unlocked_unmap;
         }

@@ -2535,6 +2535,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
     size_out: *mut u64,
     uuid_out: *mut u8,
 ) -> u32 {
+    // SAFETY: bridge FFI caller provides valid out-pointers when non-null; `LockGuard` serializes `iface_mut()`.
     unsafe {
         if duped_handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -3394,6 +3395,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
 ) -> u32 {
+    // SAFETY: bridge FFI caller provides valid out-pointers and `pte_buf` of `pte_buf_bytes`; `LockGuard` serializes `iface_mut()`.
     unsafe {
         if num_written_out.is_null() || num_remaining_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -3502,6 +3504,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
 ) -> u32 {
+    // SAFETY: bridge FFI caller provides valid out-pointers and `phys_buf` of `phys_buf_bytes`; `LockGuard` serializes `iface_mut()`.
     unsafe {
         if num_written_out.is_null() || num_remaining_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;

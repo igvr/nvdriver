@@ -734,6 +734,7 @@ void nv_rs_rmapi_stop_backing_reclaim(void) { mock_rmapi_stop_reclaim_calls++; }
 void nv_rs_rmapi_engine_events_later(void) { mock_rmapi_engine_events_calls++; }
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *l) { (void)l; return mock_defer_dma_unmap; }
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *l) { (void)l; mock_unmap_pci_dma_calls++; }
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id) { (void)gpu_id; }
 
 static bool mock_ga10x_is_asleep = false;
 static int mock_ga10x_restore_calls = 0;

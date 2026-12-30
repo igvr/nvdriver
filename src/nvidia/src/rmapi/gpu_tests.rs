@@ -25043,11 +25043,9 @@ mod pr10_tests {
                 .unwrap();
         }
         assert_eq!(f.node.classes.dma_maps_io_live_count(), 12);
-        // Fail unmap first so all 12 records transition in-place to pending_cleanup.
         f.eng.fail_unmap = true;
         assert!(!f.revoke(IO_A));
         assert!(f.revoke(IO_B), "unrelated IO token sees 0 matches");
-        // Now succeed retry and verify all 12 records retire cleanly.
         f.eng.fail_unmap = false;
         assert!(f.retry(f.gpu));
         assert!(f.retry(f.gpu));

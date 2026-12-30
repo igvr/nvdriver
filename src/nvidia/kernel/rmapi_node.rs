@@ -2822,6 +2822,7 @@ impl ExternalMemory {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalMemory> {
     use nv_rs_core::rmapi::memory::Backing;
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `RMAPI_NODE_PTR`.
     unsafe {
         let obj = RMAPI_NODE_PTR
             .as_ref()?
@@ -10673,8 +10674,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
                 }
             }
-            // Non-GSP GPU DMA has stopped; retire any retained peer I/O mappings when the
-            // GPU has no remaining active/retained engines, GSP sessions, or DMA quarantine.
             if retired && !had_gsp_session && gpu_io_quiescence_ready_locked(gpu_id) {
                 nv_rs_rmapi_gpu_io_quiesced_locked(gpu_id);
             }
@@ -16687,6 +16686,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
     if top.is_null() || out.is_null() {
         return false;
     }
+    // SAFETY: `top` and `out` are non-null; C caller provides `len` readable bytes and a writable `OsDescPin`.
     unsafe {
         let top = slice::from_raw_parts(top, len);
         let Some(request) = os_desc_prepin_ioctl(escape, top, control_node) else {
@@ -16922,9 +16922,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_io_retire_gpu(
     #[cfg(nv_rs_edu_guest)]
     let effective_quiesced = hardware_quiesced && gpu_id != 0;
     #[cfg(not(nv_rs_edu_guest))]
-    // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
-    let uvm_clear =
-        unsafe { crate::uvm_node::retry_io_retire_gpu(gpu_id, token, effective_quiesced) };
+    let uvm_clear = {
+        // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+        unsafe { crate::uvm_node::retry_io_retire_gpu(gpu_id, token, effective_quiesced) }
+    };
     #[cfg(nv_rs_edu_guest)]
     let uvm_clear = true;
     // SAFETY: `valid(node)` checked above; caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.

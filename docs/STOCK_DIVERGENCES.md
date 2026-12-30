@@ -283,13 +283,16 @@ Existing entries keep their original numbers.
   registered cooperative BAR provider (`kernel-open/nvidia/io_mem_provider.h`:
   `nv_rs_io_mem_provider_register`, `nv_rs_io_mem_provider_revoke`, `nv_rs_io_mem_provider_wait_drained_timeout`,
   `nv_rs_io_mem_provider_unregister`) is imported as `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`, routed via
-  `pci_p2pdma_distance` + ACS checks (bus-direct under a common switch without ACS redirect, or `dma_map_resource`
-  through the host bridge / IOMMU), mapped uncached (`VOL = 1`, `SYS_COH`, `DEVICE_READ_ONLY` enforced across native
+  `pci_p2pdma_distance` + `NVreg_GrdmaPciTopoCheckOverride` (matching `dmabuf_p2p.c` SD-45: `0` warns and allows
+  host-bridge routes, `1` allows silently, `2` refuses all) + ACS checks (bus-direct under a common switch without
+  ACS redirect, or `dma_map_resource` through the host bridge / IOMMU), mapped uncached (`VOL = 1`, `SYS_COH`, `DEVICE_READ_ONLY` enforced across native
   RM, GSP-RM, and integrated UVM), refused for CPU `MAP_MEMORY` (`0x4e`), `EXPORT_OBJECT_TO_FD` (`0x3d05`),
   Memory Mapper (`0x00fe`), and the optional UVM bridge (`NV_ERR_NOT_SUPPORTED`), and revoked synchronously via
   `mmu_interval_notifier` or `nv_rs_io_mem_provider_revoke`.
-  Uncooperative `VM_IO | VM_PFNMAP` mappings (such as raw sysfs `resourceN` without a registered provider) still
-  fail closed with `NV_ERR_NOT_SUPPORTED`; ranges outside a valid single `VM_IO | VM_PFNMAP` mapping return stock's
+  Uncooperative `VM_IO | VM_PFNMAP` mappings (such as raw sysfs `resourceN` without a registered provider),
+  non-PCI MMIO mappings, kernels without `CONFIG_MMU_NOTIFIER`, writable imports on `follow_pfn`-only kernels,
+  and other `NVOS32_DESCRIPTOR_TYPE_*` descriptor types beyond `PAGE_ARRAY` / `IO_MEMORY` remain refused with
+  `NV_ERR_NOT_SUPPORTED`; ranges outside a valid single `VM_IO | VM_PFNMAP` mapping return stock's
   `NV_ERR_INVALID_ADDRESS`. If a GPU fails to confirm TLB invalidation on teardown, writable PTEs are cleared and
   UVM PDB detach/quarantine is attempted while the DMA mapping and provider lease remain retained
   (`RETAINED_PENDING`, `nv_rs_io_mem_provider_revoke` returning `-EBUSY`) until a live retry succeeds or confirmed
@@ -310,10 +313,12 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/uvm_node.c`, `src/nvidia/src/rmapi/{memory,gpu,node,system}.rs`,
   `src/nvidia/kernel/{rmapi_node,rmapi_memory,rmapi_engine,gsp_route,uvm_node,uvm_interface_ffi}.rs`.
 - **Status:** Open. Verified offline via the stock R580 binary oracle (`check_rmapi_memory_binary.py --io-memory`),
-  Rust core/UVM/RM unit suites, host C probes (4 KiB and 64 KiB `PAGE_SHIFT`, ASan+UBSan GCC/Clang), Linux 7.4.0 /
-  6.8 / 5.15 module builds and codegen gates, and QEMU TCG direct + `--iommu` guest boots using a cooperative
-  `ivshmem-plain` BAR provider over `nv_rs_io_mem_provider_*`; not yet validated on physical NVIDIA GPU + physical
-  peer PCIe endpoint hardware with real CUDA workloads.
+  Rust core/UVM/RM unit suites, host C probes (4 KiB and 64 KiB `PAGE_SHIFT`, `follow_pfnmap_start` / `follow_pte` /
+  `follow_pfn` compat harnesses, ASan+UBSan GCC/Clang), Linux 7.4.0 module build and codegen gates, and 4 live
+  Linux 7.4.0 QEMU TCG boots (common PCIe switch `p2pdma_dist >= 0` and separate root ports `p2pdma_dist < 0`,
+  direct and strict VT-d IOMMU, `NVreg_GrdmaPciTopoCheckOverride=0/1/2`) using a cooperative `ivshmem-plain` BAR
+  provider over `nv_rs_io_mem_provider_*`; not yet validated on physical NVIDIA GPU + physical peer PCIe endpoint
+  hardware with real CUDA workloads.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 

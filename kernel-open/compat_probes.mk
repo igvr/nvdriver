@@ -258,6 +258,9 @@ endif
 # Linux 6.12 introduced follow_pfnmap_start() and follow_pfnmap_end().
 ifeq ($(shell grep -qsw 'follow_pfnmap_start' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfnmap_end' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfnmap_start' $(objtree)/Module.symvers && grep -qsw 'follow_pfnmap_end' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FOLLOW_PFNMAP_START
+ifeq ($(shell awk '/struct follow_pfnmap_args[[:space:]]*\{/,/\};/' $(srctree)/include/linux/mm.h 2>/dev/null | grep -qsw 'addr_mask' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FOLLOW_PFNMAP_ADDR_MASK
+endif
 endif
 ifeq ($(shell grep -qsw 'follow_pfn' $(srctree)/include/linux/mm.h && grep -qsw 'follow_pfn' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FOLLOW_PFN

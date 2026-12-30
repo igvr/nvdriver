@@ -7248,8 +7248,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if super::server::is_non_copyable_class(class) {
                             return status::INVALID_ARGUMENT;
                         }
-                        if self.classes.find(request.client, h_obj).is_none() {
+                        let Some(entry) = self.classes.find(request.client, h_obj) else {
                             return status::OBJECT_NOT_FOUND;
+                        };
+                        if entry.kind == Kind::Memory
+                            && self
+                                .classes
+                                .memory
+                                .find(request.client, h_obj)
+                                .is_some_and(|m| matches!(m.backing, Backing::IoMemory { .. }))
+                        {
+                            return status::NOT_SUPPORTED;
                         }
                     }
                     i += 1;
@@ -11833,6 +11842,59 @@ mod version_negotiation_tests {
         );
         assert_eq!(NvStatus(word(&map_cpu, 40)), status::NOT_SUPPORTED);
 
+        // Batch EXPORT_OBJECTS_TO_FD preflight rejects [ordinary_mem, io_mem] before
+        // initializing the FD or exporting any slot.
+        let ord_handle = 0x5c00_00a9u32;
+        let mut ord_top = orig;
+        set_word(&mut ord_top, 8, ord_handle);
+        set_word(&mut ord_top, 16, 0x4000_1010);
+        set_quad(&mut ord_top, 32, 0xfff);
+        let mut ord_slot = OsDescPin::user_pages(DESCRIPTOR_ADDRESS, 1, DESCRIPTOR_TOKEN + 1, true);
+        assert_eq!(
+            submit_prepared_descriptor(&mut node, &mut os, &call, &mut ord_top, &mut ord_slot),
+            status::OK
+        );
+        os.export_fd = 7;
+        os.export_owner = 0xfeed_0001;
+        let mut batch = [0u8; 2128];
+        set_word(&mut batch, 0, 7);
+        set_word(&mut batch, 4, device);
+        batch[8..10].copy_from_slice(&4u16.to_le_bytes());
+        set_word(&mut batch, 0x4c, ord_handle);
+        set_word(&mut batch, 0x50, handle);
+        batch[0x84c..0x84e].copy_from_slice(&2u16.to_le_bytes());
+        batch[0x84e..0x850].copy_from_slice(&0u16.to_le_bytes());
+        let mut ctrl_top = [0u8; 32];
+        set_word(&mut ctrl_top, 0, client);
+        set_word(&mut ctrl_top, 4, client);
+        set_word(&mut ctrl_top, 8, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD);
+        set_word(&mut ctrl_top, 24, batch.len() as u32);
+        let ctrl_call = Call {
+            escape: escape::RM_CONTROL,
+            control_node: true,
+            ..call
+        };
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                &mut os,
+                &mut eng,
+                &ctrl_call,
+                call.caller.owner,
+                &mut ctrl_top,
+                &mut batch,
+                &mut [],
+                &mut UserWrites::default(),
+                None,
+            ),
+            0
+        );
+        assert_eq!(NvStatus(word(&ctrl_top, 28)), status::NOT_SUPPORTED);
+        assert!(
+            node.exports.find_fd(0xfeed_0001).is_none(),
+            "failed batch preflight must not initialize export FD or write partial slots"
+        );
+
+        node.free_native_subtree(&mut os, &mut eng, client, ord_handle);
         node.free_native_subtree(&mut os, &mut eng, client, handle);
         assert_eq!((os.io_unregistered, os.io_released), (1, 1));
     }

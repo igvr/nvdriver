@@ -1508,14 +1508,51 @@ impl SysmemPageTree {
             || self.pending_orphan_clear.is_some()
     }
 
+    fn va_space_owns_dir(&self, current: Option<(u64, Option<PageDir>)>) -> bool {
+        current.is_some_and(|(id, root)| {
+            id == self.rm_space_id
+                && root.is_none_or(|root| {
+                    root.sysmem != self.root_vid() && root.address == self.root_phys
+                })
+        })
+    }
+
     /// Revoke all mappings of `token` in this tree, batching PTE unmaps behind one
     /// TLB invalidation. A failed clear or invalidate keeps the affected ranges on
     /// the tree and prevents release of the provider lease.
-    #[inline(never)]
     fn revoke_io_token_with(
         &mut self,
         token: u64,
+        flush: impl FnMut(&mut Self) -> Result<(), NvStatus>,
+    ) -> bool {
+        let gsp_backed = self.gsp_backed;
+        self.revoke_io_token_with_dir(
+            token,
+            flush,
+            |va_token| {
+                let client = (va_token >> 32) as u32;
+                let handle = va_token as u32;
+                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+                unsafe {
+                    let id = rmapi_node::uvm_rm_space_id(client, handle);
+                    let root = rmapi_node::vaspace_page_directory(client, handle);
+                    (root.is_some() || (id != 0 && gsp_backed)).then_some((id, root))
+                }
+            },
+            |client, handle, gsp| {
+                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
+                unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp) }
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn revoke_io_token_with_dir(
+        &mut self,
+        token: u64,
         mut flush: impl FnMut(&mut Self) -> Result<(), NvStatus>,
+        current: impl FnOnce(u64) -> Option<(u64, Option<PageDir>)>,
+        unset: impl FnOnce(u32, u32, bool) -> NvStatus,
     ) -> bool {
         if self.io_maps.is_empty() {
             return true;
@@ -1554,7 +1591,6 @@ impl SysmemPageTree {
             if !unmapped {
                 self.note_refused_clear();
             }
-            // Record per-entry PTE clear status temporarily; resolved after the single flush below.
             self.io_maps.as_mut_slice()[i].unconfirmed = !(prep.is_ok() && unmapped);
         }
         if !found {
@@ -1589,15 +1625,66 @@ impl SysmemPageTree {
             self.retain_io_maps(|entry| entry.length != 0);
         }
         if !all_confirmed && self.token != 0 && !self.pdb_detached {
-            // Try to detach the page directory once while its VA space is still registered.
-            let _ = quarantine_tree_with(self, true, |client, handle, gsp_backed| {
-                // SAFETY: caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`.
-                unsafe {
-                    rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
-                }
-            });
+            // Detach only if the VA space still names this tree's directory; a replacement
+            // directory on a shared `space_id` must remain installed.
+            let owns_dir = self.va_space_owns_dir(current(self.token));
+            let _ = quarantine_tree_with(self, owns_dir, unset);
         }
         all_confirmed
+    }
+
+    /// Retires `token` on a confirmed-stopped GPU without issuing a TLB invalidate.
+    /// Drops entries only when the tree cannot be reached after a restart (`lost_and_stopped()`
+    /// or already detached from RM) or every PTE of `token` is cleared in page-table memory
+    /// with no pending split/orphan restore.
+    #[inline(never)]
+    fn clear_io_token_while_stopped(&mut self, token: u64) -> bool {
+        if self.io_maps.is_empty() {
+            return true;
+        }
+        if self.lost_and_stopped()
+            || (self.token == 0
+                && matches!(
+                    self.hold,
+                    TreeHold::PendingRootRetirement | TreeHold::PendingInvalidation
+                ))
+        {
+            self.drop_io_token(token);
+            return true;
+        }
+        let mut all_cleared = true;
+        let mut any_cleared = false;
+        let had_pending_restore =
+            self.pending_big_restore.is_some() || self.pending_orphan_clear.is_some();
+        let len = self.io_maps.len();
+        for i in 0..len {
+            let entry = self.io_maps.as_slice()[i];
+            if entry.token != token {
+                continue;
+            }
+            let (prep, _) =
+                self.prepare_unmap_boundaries(entry.base, entry.length, SplitTlb::Locked);
+            let unmapped = self.unmap_range_best_effort(entry.base, entry.length);
+            if !unmapped {
+                self.note_refused_clear();
+            }
+            if prep.is_ok()
+                && unmapped
+                && !had_pending_restore
+                && self.pending_big_restore.is_none()
+                && self.pending_orphan_clear.is_none()
+            {
+                self.io_maps.as_mut_slice()[i].length = 0;
+                any_cleared = true;
+            } else {
+                self.io_maps.as_mut_slice()[i].unconfirmed = true;
+                all_cleared = false;
+            }
+        }
+        if any_cleared {
+            self.retain_io_maps(|entry| entry.length != 0);
+        }
+        all_cleared
     }
 
     /// The tree lost its video memory ([`lose_vid_area`]) and the GPU was confirmed stopped: nothing walks its tables
@@ -1650,12 +1737,7 @@ impl SysmemPageTree {
             if gpu_dma_retained(self.gpu_id) {
                 return Err(status::BUSY_RETRY);
             }
-            if current(self.token).is_some_and(|(id, root)| {
-                id == self.rm_space_id
-                    && root.is_none_or(|root| {
-                        root.sysmem != self.root_vid() && root.address == self.root_phys
-                    })
-            }) {
+            if self.va_space_owns_dir(current(self.token)) {
                 let result = unset(self.token);
                 if result != status::OK {
                     return Err(result);
@@ -4057,7 +4139,9 @@ pub(crate) unsafe fn retry_io_retire_gpu(
             continue;
         }
         if quiesced_stop {
-            tree.drop_io_token(token);
+            if !tree.clear_io_token_while_stopped(token) {
+                any_remaining = true;
+            }
         } else if !tree.revoke_io_token_with(token, SysmemPageTree::flush_tlb_or_latch) {
             any_remaining = true;
         }
@@ -6205,8 +6289,10 @@ impl Backend for KernelUvmBackend {
             Err(st) => return Ok(st),
         };
         if is_peer_vram {
-            // Peer VRAM bypasses local L2 even with `ForceCached`, and disables
-            // atomics over PCIe while keeping them over NVLink (`uvm_volta_mmu.c:178-251`).
+            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
+            // even if the caller passes `caching_type=2` (`ForceCached`).
+            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
             cached = false;
             // SAFETY: `map_external` runs under `nv_rs_rmapi_lock`.
             let has_nvlink = unsafe {
@@ -27437,9 +27523,7 @@ pub(crate) mod tests {
         );
         assert!(tree.io_maps.is_empty());
 
-        // Regression test: if a first revoke fails its TLB flush and detaches the PDB
-        // (`pdb_detached == true`), a subsequent retry whose flush succeeds must still
-        // settle the mapping instead of staying wedged forever in RETAINED_PENDING.
+        // Retrying after a failed TLB flush that detached the PDB must settle once a flush succeeds.
         let retry_va = BASE + WINDOWS * PAGE_2M;
         assert!(tree.reserve_io_maps(1));
         assert!(tree.map_page_4k(
@@ -27461,8 +27545,7 @@ pub(crate) mod tests {
         assert!(tree.io_maps.is_empty());
         tree.pdb_detached = false;
 
-        // Populate a 16 x 2 MiB existing mapping with 2 MiB leaves so prepare_external_replace_tables
-        // queries every 2 MiB window; peer I/O replacement must peek only 1 single-page DMA base.
+        // 2 MiB-aligned peer I/O replacement across 16 windows must peek the DMA base once.
         let client = alloc_test_rm_client_and_device(&rm_node, GPU);
         // SAFETY: serialized under `test_rmapi_node()`.
         unsafe {
@@ -27552,9 +27635,7 @@ pub(crate) mod tests {
             );
         }
 
-        // 64 KiB-aligned (non-2M-aligned) peer I/O replacement exercises both `can_replace_as_2m`
-        // (false) and `can_replace_as_64k` (true) across all 16 windows while still doing only
-        // one single-page DMA peek.
+        // 64 KiB-aligned replacement checks both 2 MiB and 64 KiB paths with one DMA peek.
         PEEK_CALLS.store(0, Ordering::SeqCst);
         PEEK_PAGES.store(0, Ordering::SeqCst);
         {
@@ -27595,6 +27676,102 @@ pub(crate) mod tests {
             let mut pools = SemaphorePoolTable::new();
             trees.as_mut_slice()[slot].destroy(&mut pools);
             let _ = (&mut *rm_node.node).classes.memory.remove(client, H_IO);
+        }
+    }
+
+    #[test]
+    fn peer_io_revoke_does_not_unset_foreign_directory_on_shared_space_id() {
+        const GPU: u32 = 0x0007_032a;
+        const IO_TOK: u64 = 0xdead_5000;
+        const BASE: u64 = 0x5_0000_0000;
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = (0xc1d0_0001u64 << 32) | 0x5c00_0010u64;
+        tree.rm_space_id = 42;
+        tree.hold = TreeHold::PendingUnset;
+        assert!(tree.reserve_io_maps(1));
+        assert!(tree.map_page_4k(BASE, 0x8900_0000, false, Protection::ReadWrite, false));
+        tree.record_io_map(IO_TOK, BASE, PAGE_4K, false);
+
+        // Replacement directory on the same space_id must not be cleared.
+        let mut unset_calls = 0usize;
+        let foreign = PageDir {
+            address: tree.root_phys + PAGE_4K,
+            entries: 512,
+            sysmem: true,
+        };
+        assert!(!tree.revoke_io_token_with_dir(
+            IO_TOK,
+            |_| Err(NvStatus(0x65)),
+            |_| Some((42, Some(foreign))),
+            |_, _, _| {
+                unset_calls += 1;
+                status::OK
+            },
+        ));
+        assert_eq!(unset_calls, 0);
+        assert!(!tree.pdb_detached);
+        assert_eq!(tree.io_maps.len(), 1);
+
+        // Matching directory identity is detached when unconfirmed.
+        let own = PageDir {
+            address: tree.root_phys,
+            entries: 512,
+            sysmem: true,
+        };
+        assert!(!tree.revoke_io_token_with_dir(
+            IO_TOK,
+            |_| Err(NvStatus(0x65)),
+            |_| Some((42, Some(own))),
+            |_, _, _| {
+                unset_calls += 1;
+                status::OK
+            },
+        ));
+        assert_eq!(unset_calls, 1);
+        assert!(tree.pdb_detached);
+    }
+
+    #[test]
+    fn peer_io_quiesced_retire_keeps_record_when_surviving_tree_cannot_clear_ptes() {
+        const GPU: u32 = 0x0007_032b;
+        const IO_TOK: u64 = 0xdead_5001;
+        const BASE: u64 = 0x6_0000_0000;
+
+        let _page_trees = PageTreesTestGuard::lock();
+        let mut tree = tree_with_root(GPU);
+        tree.token = (0xc1d0_0002u64 << 32) | 0x5c00_0011u64;
+        tree.owner = 1;
+        assert!(tree.reserve_io_maps(1));
+        assert!(tree.map_page_4k(BASE, 0x8a00_0000, false, Protection::ReadWrite, false));
+        tree.record_io_map(IO_TOK, BASE, PAGE_4K, false);
+        assert_ne!(read_pte(&tree, BASE), 0);
+
+        // Pending orphan clear leaves PTE state unresolved: quiesced retire must retain.
+        tree.pending_orphan_clear = Some(PendingOrphanClear {
+            table: 0,
+            offset: 0,
+            count: 1,
+        });
+        // SAFETY: serialized under `_page_trees`.
+        let slot = unsafe {
+            (*ptr::addr_of_mut!(PAGE_TREES))
+                .push(tree)
+                .expect("tree slot")
+        };
+        // SAFETY: serialized under `_page_trees`.
+        unsafe {
+            assert!(!retry_io_retire_gpu(GPU, IO_TOK, true));
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            assert_eq!(trees.as_slice()[slot].io_maps.len(), 1);
+            assert_eq!(read_pte(&trees.as_slice()[slot], BASE), 0);
+
+            // Once unresolved split/orphan state clears, quiesced retire succeeds cleanly.
+            trees.as_mut_slice()[slot].pending_orphan_clear = None;
+            assert!(retry_io_retire_gpu(GPU, IO_TOK, true));
+            assert!(trees.as_slice()[slot].io_maps.is_empty());
+            let mut pools = SemaphorePoolTable::new();
+            trees.as_mut_slice()[slot].destroy(&mut pools);
         }
     }
 }

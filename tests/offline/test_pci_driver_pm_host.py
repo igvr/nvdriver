@@ -1009,6 +1009,7 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id) { (void)gpu_id; M.fail_user_mapp
 void nv_rs_rmapi_engine_events_later(void) { M.engine_events_later_calls++; }
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci) { (void)pci; return false; }
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_stop_backing_reclaim(void) {}
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}

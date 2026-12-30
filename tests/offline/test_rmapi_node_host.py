@@ -349,6 +349,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define DEFINE_RATELIMIT_STATE(name, iv, br) struct ratelimit_state name = { (iv), (br) }
         static inline int __ratelimit(struct ratelimit_state *rs) { (void)rs; return 1; }
         #define dev_warn(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define dev_warn_ratelimited          dev_warn
         #define WARN_ON(cond) ({ int __c = !!(cond); __c; })
         #define WARN_ON_ONCE(cond) WARN_ON(cond)
 
@@ -706,6 +707,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define X86_FEATURE_AVX  4
         #define X86_FEATURE_AVX2 5
         #define X86_FEATURE_CLFLUSH 6
+        #define X86_FEATURE_HYPERVISOR 31
         static inline bool boot_cpu_has(int bit) { (void)bit; return true; }
         static inline bool pat_enabled(void) { return true; }
         extern unsigned int tsc_khz;
@@ -942,6 +944,9 @@ MOCK_HEADERS: dict[str, str] = {
         static inline int pci_pcie_type(const struct pci_dev *dev) { (void)dev; return 0; }
         static inline pci_bus_addr_t pci_bus_address(struct pci_dev *pdev, int bar) {
             return (pci_bus_addr_t)pdev->resource[bar].start;
+        }
+        static inline int pci_p2pdma_distance(struct pci_dev *provider, struct device *client, bool verbose) {
+            (void)provider; (void)client; (void)verbose; return -1;
         }
         static inline dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys_addr,
                                                   size_t size, enum dma_data_direction dir,

@@ -1089,7 +1089,15 @@ static struct nv_rs_io_mem_provider *g_s3_rev_arg;
 static void s3_spawn_rev(struct mmu_interval_notifier *mni) {
     (void)mni;
     assert(pthread_create(&g_s3_rev_tid, NULL, s3_revoke_thread, g_s3_rev_arg) == 0);
-    usleep(500);
+    for (;;) {
+        bool revoking;
+        mutex_lock(&nv_rs_io_mem_provider_lock);
+        revoking = g_s3_rev_arg->revoking;
+        mutex_unlock(&nv_rs_io_mem_provider_lock);
+        if (revoking)
+            break;
+        sched_yield();
+    }
 }
 static void test_scenario_3_early_invalidate_during_activation(struct pci_dev *pdev, struct module *mod) {
     for (int point = 0; point < 3; point++) {
@@ -1369,9 +1377,9 @@ static void test_scenario_6_final_put_vs_revoke_storm(struct pci_dev *pdev, stru
         pthread_t td, tm;
         assert(pthread_create(&td, NULL, s6_destroy_thread, &ctx) == 0);
         assert(pthread_create(&tm, NULL, s6_mni_thread, &ctx) == 0);
+        int before = atomic_load(&g_dma_unmap_total);
         atomic_store(&ctx.go, 1);
 
-        int before = atomic_load(&g_dma_unmap_total);
         assert(nv_rs_io_mem_provider_revoke(prov) == 0);
         assert(atomic_load(&g_dma_unmap_total) >= before + 1);
         pthread_join(td, NULL);
@@ -1384,11 +1392,9 @@ static void test_scenario_6_final_put_vs_revoke_storm(struct pci_dev *pdev, stru
     atomic_store(&g_delay_destroy_us, 0);
 }
 
-/* Scenario 8: Variable-data multi-provider concurrent stress.
- * Exercises 4 concurrent importer threads across 3 independent BAR2 providers
- * with unique priv cookies, unique non-overlapping (bar_offset, length, writable)
- * tuples, exact per-4K DMA readback, mixed per-token RETAIN/CLEANUP decisions,
- * and concurrent provider_revoke + mni_invalidate + drop_user_token + GPU retry. */
+/* Scenario 8: 4 importer threads across 3 independent BAR2 providers with variable
+ * (bar_offset, length, writable) extents, mixed CLEANUP/RETAIN revocations, and
+ * concurrent provider_revoke, MNI invalidation, token drops, and GPU retirement. */
 struct s8_slot {
     struct file *file;
     u64 bar_off;
@@ -1619,7 +1625,6 @@ static void test_scenario_8_variable_data_multiprovider_stress(struct pci_dev *p
     for (int t = 0; t < 4; t++)
         pthread_join(imp[t], NULL);
 
-    /* Verify exact per-provider acquire counts, XOR checksums, and total bytes. */
     assert(atomic_load(&tpA.acquires) == NA && atomic_load(&tpA.releases) == 0);
     assert(atomic_load(&tpB.acquires) == NB && atomic_load(&tpB.releases) == 0);
     assert(atomic_load(&tpC.acquires) == NC && atomic_load(&tpC.releases) == 0);
@@ -1674,7 +1679,7 @@ static void test_scenario_8_variable_data_multiprovider_stress(struct pci_dev *p
             assert(atomic_load(&g_live_gpu_tlb[tok]) == 1);
         }
     }
-    /* Zero cross-talk on Provider B and Provider C! */
+    /* Providers B and C must remain unaffected. */
     assert(atomic_load(&tpB.releases) == 0 && atomic_load(&tpC.releases) == 0);
     for (int i = NA; i < TOTAL; i++) {
         u64 tok = slots[i].tok;
@@ -1685,7 +1690,7 @@ static void test_scenario_8_variable_data_multiprovider_stress(struct pci_dev *p
                             slots[i].host_pages * PAGE_SIZE, slots[i].writable, slots[i].dma_base);
     }
 
-    /* Drop the odd (RETAINED_PENDING) tokens now: KEEP_PENDING must retain all 16 leases! */
+    /* Dropping RETAINED_PENDING tokens must keep their leases held (KEEP_PENDING). */
     for (int i = 1; i < NA; i += 2)
         drop_user_token(slots[i].tok);
     assert(atomic_load(&tpA.releases) == NA / 2);
@@ -1748,7 +1753,7 @@ static void test_scenario_8_variable_data_multiprovider_stress(struct pci_dev *p
         assert(atomic_load(&g_live_gpu_tlb[slots[i].tok]) == 0);
     }
 
-    /* Provider C must still be completely untouched with exact DMA/phys/bytes! */
+    /* Provider C must remain untouched. */
     assert(atomic_load(&tpC.releases) == 0);
     for (int i = NA + NB; i < TOTAL; i++) {
         u64 tok = slots[i].tok;
@@ -1958,6 +1963,7 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             for mode, page_shift in (
                 ("MODE_PFNMAP", 12),
                 ("MODE_PFNMAP", 16),
+                ("MODE_PFNMAP_NO_MASK", 12),
                 ("MODE_FOLLOW_PTE", 12),
             ):
                 exe = tmp_path / f"pfn_walk_{mode}_{page_shift}"
@@ -1982,6 +1988,140 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
                     timeout=COMPILE_TIMEOUT,
                 )
                 run_probe(exe, f"peer_io_pfn_walk_{mode}_{page_shift}", timeout=30)
+
+    def test_lookup_user_io_without_mmu_notifier_preserves_invalid_address(self):
+        c_src = RMAPI_NODE_C.read_text(encoding="utf-8")
+        fns = "\n\n".join(
+            [
+                extract_c_function(c_src, "nv_rs_pfn_has_page_backing"),
+                extract_c_function(c_src, "nv_rs_follow_pfn_span"),
+                extract_c_function(c_src, "nv_rs_io_mem_walk_vma_locked"),
+                extract_c_function(c_src, "nv_rs_rmapi_os_lookup_user_io"),
+            ]
+        )
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define PAGE_SHIFT 12u
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define PAGE_MASK (~(PAGE_SIZE - 1UL))
+#define NV_RS_GPU_PAGE_SHIFT 12u
+#define NV_RS_GPU_PAGE_SIZE (1ULL << NV_RS_GPU_PAGE_SHIFT)
+#define U64_MAX UINT64_MAX
+#define VM_IO 0x4000UL
+#define VM_PFNMAP 0x0400UL
+#define VM_READ 0x1UL
+#define VM_WRITE 0x2UL
+#define IORESOURCE_SYSTEM_RAM 1u
+#define IORES_DESC_NONE 0u
+#define REGION_DISJOINT 0
+#define CONFIG_MMU_NOTIFIER 0
+#define IS_ENABLED(x) (x)
+#define NV_RS_HAVE_FOLLOW_PFNMAP_START 1
+#define NV_RS_STATUS_INVALID_ADDRESS 0x1eu
+#define NV_RS_STATUS_INVALID_ARGUMENT 0x1fu
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56u
+#define min(a, b) ((a) < (b) ? (a) : (b))
+struct file { int refs; };
+struct mm_struct { struct vm_area_struct *vma; };
+struct task_struct { struct mm_struct *mm; };
+struct vm_area_struct {
+    unsigned long vm_start, vm_end, vm_flags;
+    struct file *vm_file;
+    struct mm_struct *vm_mm;
+};
+struct follow_pfnmap_args {
+    struct vm_area_struct *vma;
+    unsigned long address;
+    unsigned long pfn;
+    bool writable;
+};
+static struct task_struct g_task;
+#define current (&g_task)
+static int g_region_rc = REGION_DISJOINT;
+static inline void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
+static inline void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
+static inline struct file *get_file(struct file *f) { f->refs++; return f; }
+static inline void fput(struct file *f) { assert(f->refs > 0); f->refs--; }
+static inline void cond_resched(void) {}
+static inline bool nv_rs_vma_is_own_driver(const struct vm_area_struct *v) { return !v->vm_file; }
+static inline bool pfn_valid(unsigned long pfn) { (void)pfn; return false; }
+static inline int region_intersects(u64 start, u64 len, u32 flags, u32 desc) {
+    (void)start; (void)len; (void)flags; (void)desc;
+    return g_region_rc;
+}
+static struct vm_area_struct *find_vma_intersection(struct mm_struct *mm, unsigned long start,
+                                                    unsigned long end) {
+    struct vm_area_struct *v = mm->vma;
+    if (v && v->vm_start < end && v->vm_end > start)
+        return v;
+    return NULL;
+}
+static int follow_pfnmap_start(struct follow_pfnmap_args *a) {
+    a->pfn = 0x100000UL + ((a->address - a->vma->vm_start) >> PAGE_SHIFT);
+    a->writable = true;
+    return 0;
+}
+static void follow_pfnmap_end(struct follow_pfnmap_args *a) { (void)a; }
+""" + fns + r"""
+int main(void) {
+    struct file f = { .refs = 1 };
+    struct vm_area_struct vma = {
+        .vm_start = 0x10000000UL,
+        .vm_end = 0x10010000UL,
+        .vm_flags = VM_IO | VM_PFNMAP | VM_READ | VM_WRITE,
+        .vm_file = &f,
+    };
+    struct mm_struct mm = { .vma = &vma };
+    u64 tok = 99;
+    vma.vm_mm = &mm;
+    g_task.mm = &mm;
+
+    /* Unmapped range preserves NV_ERR_INVALID_ADDRESS (0x1e). */
+    assert(nv_rs_rmapi_os_lookup_user_io(0x20000000ULL, 1, true, &tok) == NV_RS_STATUS_INVALID_ADDRESS);
+    assert(tok == 0 && f.refs == 1);
+
+    /* Valid VM_IO | VM_PFNMAP non-RAM range fails closed with NV_ERR_NOT_SUPPORTED (0x56). */
+    assert(nv_rs_rmapi_os_lookup_user_io(0x10000000ULL, 1, true, &tok) == NV_RS_STATUS_NOT_SUPPORTED);
+    assert(tok == 0 && f.refs == 1);
+
+    /* System RAM PFN range preserves NV_ERR_INVALID_ADDRESS (0x1e). */
+    g_region_rc = 1;
+    assert(nv_rs_rmapi_os_lookup_user_io(0x10000000ULL, 1, true, &tok) == NV_RS_STATUS_INVALID_ADDRESS);
+    assert(tok == 0 && f.refs == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="peer_io_no_mni_") as tmp:
+            tmp_path = Path(tmp)
+            c_file = tmp_path / "no_mni.c"
+            exe = tmp_path / "no_mni"
+            c_file.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [
+                    *cc_cmd(),
+                    "-std=gnu11",
+                    "-UNDEBUG",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wdeclaration-after-statement",
+                    "-Wno-unused-function",
+                    "-Wno-unused-parameter",
+                    str(c_file),
+                    "-o",
+                    str(exe),
+                ],
+                check=True,
+                timeout=COMPILE_TIMEOUT,
+            )
+            run_probe(exe, "peer_io_no_mni", timeout=30)
 
 
 PFN_WALK_HARNESS = r"""
@@ -2036,6 +2176,7 @@ static bool pfn_valid(unsigned long pfn) { return (u64)pfn == g_ram_pfn; }
 
 #ifdef MODE_PFNMAP
 #define NV_RS_HAVE_FOLLOW_PFNMAP_START 1
+#define NV_RS_HAVE_FOLLOW_PFNMAP_ADDR_MASK 1
 struct follow_pfnmap_args {
     struct vm_area_struct *vma;
     unsigned long address;
@@ -2053,6 +2194,23 @@ static int follow_pfnmap_start(struct follow_pfnmap_args *args) {
         args->pfn += 7;
     args->addr_mask = g_addr_mask;
     args->writable = g_pfnmap_writable;
+    return 0;
+}
+static void follow_pfnmap_end(struct follow_pfnmap_args *args) { (void)args; }
+#endif
+
+#ifdef MODE_PFNMAP_NO_MASK
+#define NV_RS_HAVE_FOLLOW_PFNMAP_START 1
+struct follow_pfnmap_args {
+    struct vm_area_struct *vma;
+    unsigned long address;
+    unsigned long pfn;
+    bool writable;
+};
+static int follow_pfnmap_start(struct follow_pfnmap_args *args) {
+    g_walks++;
+    args->pfn = g_base_pfn + ((args->address - g_vma_start) >> PAGE_SHIFT);
+    args->writable = true;
     return 0;
 }
 static void follow_pfnmap_end(struct follow_pfnmap_args *args) { (void)args; }
@@ -2127,6 +2285,13 @@ int main(void) {
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, true, false, &phys, &out_f) ==
            NV_RS_STATUS_INVALID_ADDRESS);
     assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, TOTAL_PAGES, false, false, &phys, &out_f) == 0);
+#endif
+
+#ifdef MODE_PFNMAP_NO_MASK
+    /* Linux 6.12 follow_pfnmap_args without addr_mask advances one page per call. */
+    g_walks = 0; g_ram_pfn = U64_MAX;
+    assert(nv_rs_io_mem_walk_vma_locked(&mm, g_vma_start, 8, true, false, &phys, &out_f) == 0);
+    assert(phys == (g_base_pfn << PAGE_SHIFT) && g_walks == 8);
 #endif
 
 #ifdef MODE_FOLLOW_PTE

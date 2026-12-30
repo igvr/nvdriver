@@ -5610,8 +5610,7 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        // A single DMA segment needs only its base address during PTE construction, avoiding
-        // per-page allocation and sharing one `map_ptes_in_pdb` instantiation with the fallback.
+        // Contiguous DMA spans need only their base address, avoiding per-page lookup and allocation.
         let mut dma_base = 0u64;
         // SAFETY: The caller holds `nv_rs_rmapi_lock` and `dma_base` is writable for the call.
         let seg_rc = unsafe {

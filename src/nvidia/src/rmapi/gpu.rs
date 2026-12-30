@@ -8947,7 +8947,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// `dma_maps_by_dma` they answer [`Self::dma_maps_active_may_ref`] exactly.
     dma_maps_by_memory: HandleIndex<A>,
     dma_maps_by_resolved: HandleIndex<A>,
-    /// O(1) chained hash index over `dma_maps` backed by `Backing::IoMemory { token, .. }` (`token != 0`).
+    /// Chained hash index over `dma_maps` backed by `Backing::IoMemory { token, .. }` (`token != 0`).
     /// Stays unallocated until a peer I/O DMA mapping is recorded.
     dma_maps_by_io_token: HandleIndex<A>,
     dma_maps_io_live: usize,
@@ -14688,7 +14688,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// Class 0x71 uses the token prepared by the ioctl for both NVOS02 and NVOS32
-    /// function 27. Descriptor type 1 names pinned RAM and type 2 a peer BAR extent.
+    /// function 27: descriptor type 1 names pinned RAM and type 2 a cooperative peer
+    /// BAR extent. Any other descriptor type or unpinned request is not established.
     #[inline(never)]
     fn os_descriptor_memory(
         &mut self,
@@ -15808,8 +15809,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let (k0, k1) = io_token_key(token);
             let mut min_idx = 0usize;
             loop {
-                // Keep the lowest up to 8 matching indices >= `min_idx` sorted so even
-                // >8 mappings per token advance 8 records per bucket scan without heap alloc.
+                // Keep the lowest 8 indices >= `min_idx` sorted so bucket scans advance
+                // monotonically without heap allocation.
                 let mut batch = [0usize; 8];
                 let mut count = 0usize;
                 let mut overflow = false;

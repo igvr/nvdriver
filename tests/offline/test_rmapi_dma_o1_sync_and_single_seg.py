@@ -106,6 +106,7 @@ HARNESS_TYPES = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -378,10 +379,15 @@ enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
 #define pci_domain_nr(bus) (*(bus))
 #define pci_upstream_bridge(p) ((p)->upstream)
 static unsigned int force_p2p = 0x11;
-static int distance, resource_maps, resource_unmaps;
+static unsigned int topo_override;
+static int distance, resource_maps, resource_unmaps, topo_warns;
 static bool translating, resource_error;
 static u64 resource_addr;
 static int resource_dir;
+static unsigned int nv_rs_dmabuf_topo_check_override(void) { return topo_override; }
+static inline const char *dev_name(const struct device *dev) { (void)dev; return "peer"; }
+#define dev_warn_ratelimited(dev, fmt, ...) \
+    do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); topo_warns++; } while (0)
 #define PEER_PHYS 0x180000000ULL
 #define PEER_BUS  0x280000000ULL
 #define PEER_IOVA 0x380000000ULL
@@ -1288,9 +1294,40 @@ static void check_peer_resource(void)
         assert(base == 0 && !g_reg_dm && gpu.dev.refcnt == 1);
     }
 
+    /* Cross-domain Intel VMD route under identity IOMMU (!translating) with distance < 0:
+     * override=0 warns and succeeds via dma_map_resource(); override=1 allows silently. */
+    {
+        int vmd_domain = 0x10000;
+        peer.bus = &vmd_domain;
+        peer.upstream = NULL;
+        for (unsigned int ov = 0; ov <= 1; ++ov) {
+            reset_lifecycle(&gpu.dev, &a);
+            a.writable = true;
+            force_p2p = 0x11;
+            topo_override = ov;
+            topo_warns = 0;
+            distance = -1;
+            translating = false;
+            resource_error = false;
+            resource_dir = DMA_BIDIRECTIONAL;
+            resource_addr = PEER_PHYS + PEER_OFFSET; /* != PEER_BUS + PEER_OFFSET */
+            resource_maps = resource_unmaps = 0;
+            u64 base = CANARY;
+            assert(nv_rs_rmapi_os_register_io_memory(7, token, true, &base) == 0);
+            assert(base == PEER_PHYS + PEER_OFFSET && g_reg_dm && !g_reg_dm->io_bus_direct);
+            assert(resource_maps == 1 && resource_unmaps == 0 && topo_warns == (ov == 0 ? 1 : 0));
+            nv_rs_rmapi_os_unregister_io_memory(7, token);
+            assert(!g_reg_dm && resource_unmaps == 1 && gpu.dev.refcnt == 1);
+        }
+        peer.bus = &domain;
+        peer.upstream = &sw;
+        topo_override = 0;
+        topo_warns = 0;
+    }
+
     /* Errors before and after mapping. Each successful resource map has one
      * matching unmap even if the driver cannot publish its DMA record. */
-    enum { OFF, NO_ROUTE, ACS_ERROR, DMA_ERROR, WRONG_BUS, MISALIGNED, TOO_HIGH, ALLOC, INSERT };
+    enum { OFF, TOPO_REFUSED, ACS_ERROR, DMA_ERROR, WRONG_BUS, MISALIGNED, TOO_HIGH, ALLOC, INSERT };
     const u32 errors[] = {
         NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_NOT_SUPPORTED,
         NV_RS_STATUS_OPERATING_SYSTEM, NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_INVALID_ADDRESS,
@@ -1300,7 +1337,8 @@ static void check_peer_resource(void)
         reset_lifecycle(&gpu.dev, &a);
         a.writable = true;
         force_p2p = i == OFF ? 0 : 0x11;
-        distance = i == NO_ROUTE ? -1 : 1;
+        topo_override = i == TOPO_REFUSED ? 2 : 0;
+        distance = 1;
         downstream.redirect = i == ACS_ERROR ? -1 : 1;
         resource_dir = DMA_BIDIRECTIONAL;
         translating = i != WRONG_BUS;
@@ -1315,6 +1353,7 @@ static void check_peer_resource(void)
         assert(!base && !g_reg_dm && gpu.dev.refcnt == 1 && !nv_rs_rmapi_alloc_lock.locked);
         assert(resource_maps == (i >= DMA_ERROR) && resource_unmaps == (i > DMA_ERROR));
     }
+    topo_override = 0;
     reset_lifecycle(NULL, NULL);
 }
 
@@ -2289,6 +2328,127 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
 
     def test_production_predicate_without_dma_dev_need_sync(self) -> None:
         self._run_predicate_harness([])
+
+    def test_io_mem_p2p_domain_honors_grdma_topo_override(self) -> None:
+        source = RMAPI_NODE_C.read_text(encoding="utf-8")
+        extracted = "\n\n".join(
+            extract_c_function(source, fn)
+            for fn in (
+                "nv_rs_pci_acs_redirects",
+                "nv_rs_io_mem_p2p_domain",
+            )
+        )
+        harness_template = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define CONFIG_X86 1
+#define X86_FEATURE_HYPERVISOR 31
+#define CONFIG_PCI_P2PDMA __P2PDMA__
+#define IS_ENABLED(x) (x)
+#define PCI_EXT_CAP_ID_ACS 0x0d
+#define PCI_ACS_CTRL 0x06
+#define PCI_ACS_RR 0x0004
+#define PCI_ACS_CR 0x0008
+#define PCI_ACS_UF 0x0010
+#define PCI_EXP_TYPE_ROOT_PORT 0x4
+#define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
+enum nv_rs_p2p_map_domain {
+    NV_RS_P2P_DOMAIN_NOT_SUPPORTED = 0,
+    NV_RS_P2P_DOMAIN_BUS_ADDR,
+    NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE,
+};
+struct device { const char *name; };
+struct pci_bus { int domain; };
+struct pci_dev {
+    struct device dev;
+    struct pci_bus *bus;
+    struct pci_dev *upstream;
+    unsigned int devfn;
+    bool is_virtfn;
+    bool is_pcie;
+    int pcie_type;
+    int acs_pos;
+    u16 acs_ctrl;
+};
+static unsigned int force_p2p = 0x11;
+static unsigned int g_topo_override = 0;
+static int g_p2pdma_distance = -1;
+static bool g_in_vm = false;
+static int g_warn_count = 0;
+static bool boot_cpu_has(int bit) { (void)bit; return g_in_vm; }
+static unsigned int nv_rs_dmabuf_topo_check_override(void) { return g_topo_override; }
+static int pci_p2pdma_distance(struct pci_dev *a, struct device *b, bool v) {
+    (void)a; (void)b; (void)v; return g_p2pdma_distance;
+}
+static const char *dev_name(const struct device *d) { return d && d->name ? d->name : "dev"; }
+#define dev_warn_ratelimited(d, fmt, ...) do { (void)(d); g_warn_count++; } while (0)
+static int pci_domain_nr(struct pci_bus *b) { return b ? b->domain : 0; }
+static struct pci_dev *pci_physfn(struct pci_dev *d) { return d; }
+static struct pci_dev *pci_upstream_bridge(struct pci_dev *d) { return d ? d->upstream : NULL; }
+static bool pci_is_pcie(struct pci_dev *d) { return d && d->is_pcie; }
+static int pci_pcie_type(struct pci_dev *d) { return d ? d->pcie_type : 0; }
+static int pci_find_ext_capability(struct pci_dev *d, int cap) {
+    (void)cap; return d ? d->acs_pos : 0;
+}
+static int pci_read_config_word(struct pci_dev *d, int pos, u16 *val) {
+    (void)pos; *val = d ? d->acs_ctrl : 0; return 0;
+}
+""" + extracted + r"""
+int main(void) {
+    struct pci_bus dom0 = { .domain = 0 };
+    struct pci_bus dom_vmd = { .domain = 0x10000 };
+    struct pci_dev sw = { .dev = { "sw" }, .bus = &dom0, .is_pcie = true };
+    struct pci_dev gpu = { .dev = { "gpu" }, .bus = &dom0, .devfn = 0x08 };
+    struct pci_dev nvme_vmd = { .dev = { "nvme_vmd" }, .bus = &dom_vmd, .devfn = 0x00 };
+    struct pci_dev nvme_sock1 = { .dev = { "nvme_sock1" }, .bus = &dom0, .devfn = 0x10 };
+
+    /* 1. Default override=0 + distance < 0 (VMD / cross-socket): routes THRU_HOST_BRIDGE;
+     * warns only when CONFIG_PCI_P2PDMA=1 and not in an x86 VM. */
+    g_topo_override = 0; g_p2pdma_distance = -1; g_in_vm = false; g_warn_count = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_vmd, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    assert(g_warn_count == (__P2PDMA__ ? 1 : 0));
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    assert(g_warn_count == (__P2PDMA__ ? 2 : 0));
+
+    /* 1b. x86 VM (hypervisor bit set): suppresses warning under override=0. */
+    g_in_vm = true; g_warn_count = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_vmd, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    assert(g_warn_count == 0);
+    g_in_vm = false;
+
+    /* 2. override=1 + distance < 0: allows silently without warning. */
+    g_topo_override = 1; g_p2pdma_distance = -1; g_warn_count = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_vmd, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
+    assert(g_warn_count == 0);
+
+    /* 3. override=2: refuses all peer I/O routes even when distance >= 0. */
+    g_topo_override = 2; g_p2pdma_distance = 2; g_warn_count = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
+    assert(g_warn_count == 0);
+
+    /* 4. Common PCIe switch with ACS off: BUS_ADDR, and distance >= 0 emits no warning. */
+    gpu.upstream = &sw;
+    nvme_sock1.upstream = &sw;
+    g_topo_override = 0; g_p2pdma_distance = 2; g_warn_count = 0;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_BUS_ADDR);
+    assert(g_warn_count == 0);
+
+    /* 5. force_p2p=0 still refuses regardless of override. */
+    force_p2p = 0; g_topo_override = 1;
+    assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
+    return 0;
+}
+"""
+        for p2pdma in ("1", "0"):
+            self._compile_and_run(
+                harness_template.replace("__P2PDMA__", p2pdma),
+                ["-Wno-unused-function"],
+            )
 
 
 if __name__ == "__main__":
