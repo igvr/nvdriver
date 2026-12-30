@@ -44,6 +44,7 @@ SUBPROCESS_TIMEOUT = 60
 MOCK_TYPES_H = r"""
 #ifndef _MOCK_LINUX_TYPES_H
 #define _MOCK_LINUX_TYPES_H
+#define __maybe_unused __attribute__((unused))
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -836,7 +837,9 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_owner_reg_open_ret = 0;
 
     /* Healthy probe */
+    mock_acpi_reg_calls = mock_hwmon_reg_calls = 0;
     assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+    assert(mock_acpi_reg_calls == 1 && mock_hwmon_reg_calls == 1);
     assert(pci_get_drvdata(&pdev) == &mock_owner && mock_lease.refcount == 2); /* owner + rmapi reader */
     pdev.driver = mock_registered_driver;
 
@@ -888,6 +891,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_ga10x_restore_calls == 1 && !mock_ga10x_last_powered);
     assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
     assert(mock_unmap_pci_dma_calls == 1 && mock_queued_dwork != NULL);
+    assert(!mock_free_retained_calls);
 
     /* Rebind probe while deferred SR-IOV teardown is pending must return -EBUSY! */
     assert(mock_registered_driver->probe(&pdev, NULL) == -EBUSY);

@@ -132,7 +132,7 @@ static const struct kernel_param_ops nv_rs_sleep_save_vram_ops = {
 module_param_cb(sleep_save_vram, &nv_rs_sleep_save_vram_ops, &sleep_save_vram, 0644);
 MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU to system memory during suspend and hibernation, so the programs on it survive: 1 = if a CUDA program uses it, 2 = whatever uses it (GB20x with 580, AD10x with 615; experimental; default: 0)");
 
-static inline bool nv_rs_rtd3_active(void)
+static inline bool __maybe_unused nv_rs_rtd3_active(void)
 {
     return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
 }
@@ -396,6 +396,8 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    int stop_err, clean_err;
+    u32 gpu_id;
 
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
@@ -445,9 +447,10 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
     /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
-    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
-        (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
-    nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
+    gpu_id = nv_rs_pdev_gpu_id(pdev);
+    if (nv_rs_ga10x_asleep(gpu_id))
+        (void)nv_rs_ga10x_sleep_restore(gpu_id, false);
+    nv_rs_ga10x_sleep_reserve(gpu_id, false);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -466,9 +469,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
-        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
@@ -482,23 +484,23 @@ static void nv_rs_remove(struct pci_dev *pdev)
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
         (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
-#ifndef NV_RS_PCI_TEST_EDU
-        {
-            bool gpu_dma_quiesced = (stop_err == 0 && clean_err == 0 &&
-                                     nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE);
-            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-            if (lease) {
-                if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
-                    nv_rs_rmapi_unmap_pci_dma(lease);
-                    if (gpu_dma_quiesced)
-                        nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);
-                }
-                nv_rs_pci_put(lease);
-            }
-        }
-#endif
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    {
+        bool gpu_dma_quiesced = (stop_err == 0 && clean_err == 0 &&
+                                 nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE);
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (lease) {
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
+                nv_rs_rmapi_unmap_pci_dma(lease);
+                if (gpu_dma_quiesced)
+                    nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);
+            }
+            nv_rs_pci_put(lease);
+        }
+    }
+#endif
     {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
