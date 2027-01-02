@@ -370,6 +370,7 @@ struct nv_rs_pci {
     bool aer_mmio_blocked;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
+    void (*peer_io_drained)(struct nv_rs_pci *);
     bool retained_dma;
     bool gsp_dma_retained;
     u64 gsp_dma_retire_seq;
@@ -1423,6 +1424,26 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
 }
+/* The old binding stays on retained_pci until the callback has accounted for
+ * the drain. A new probe at the same BDF cannot supply this proof (SD-323). */
+static void nv_rs_pci_finish_peer_io(struct nv_rs_pci *p)
+{
+    void (*drained)(struct nv_rs_pci *) = NULL;
+
+    if (!READ_ONCE(p->peer_io_drained))
+        return;
+    mutex_lock(&p->access);
+    if (p->removed && (p->removed_dma_drained || pci_dev_is_disconnected(p->pdev))) {
+        drained = p->peer_io_drained;
+        WRITE_ONCE(p->peer_io_drained, NULL);
+    }
+    mutex_unlock(&p->access);
+    if (drained) {
+        drained(p);
+        nv_rs_pci_put(p);
+    }
+}
+
 void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
 {
     if (!p) return;
@@ -1432,6 +1453,7 @@ void nv_rs_pci_finish_remove(struct nv_rs_pci *p)
         !nv_rs_pci_confirm_removed_dma_locked(p))
         nvdriver_pci_reap_claim_dma(p->claim);
     mutex_unlock(&p->access);
+    nv_rs_pci_finish_peer_io(p);
 }
 /* The PCI core serializes probe and unbind with the device lock. On
  * deletion, only a PCI function already marked disconnected can be reaped. */
@@ -1461,6 +1483,8 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev, bool disconnected_on
     mutex_unlock(&old->access);
     if (!error && READ_ONCE(old->gsp_dma_retained))
         nv_rs_pci_retire_gsp_dma(old);
+    if (!error)
+        nv_rs_pci_finish_peer_io(old);
     nv_rs_pci_put(old);
     return error ? error : -EAGAIN;
 }
@@ -2597,11 +2621,26 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
     return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
-void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
+static void nv_rs_pci_retain_removed_dma_locked(struct nv_rs_pci *p)
 {
     kref_get(&p->refs);
-    mutex_lock(&p->access);
     nv_rs_pci_track_retained_dma_locked(p);
+}
+
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    nv_rs_pci_retain_removed_dma_locked(p);
+    mutex_unlock(&p->access);
+}
+
+void nv_rs_pci_retain_peer_io(struct nv_rs_pci *p, void (*drained)(struct nv_rs_pci *))
+{
+    mutex_lock(&p->access);
+    if (drained && !p->peer_io_drained) {
+        nv_rs_pci_retain_removed_dma_locked(p);
+        WRITE_ONCE(p->peer_io_drained, drained);
+    }
     mutex_unlock(&p->access);
 }
 

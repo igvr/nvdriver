@@ -2494,6 +2494,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.pci_handle_refs--;
     }
     struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
+    u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { return pci->id; }
+    void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, void (*drained)(struct nv_rs_pci *)) {
+        (void)pci; (void)drained;
+        assert(!"RAM teardown must not retain a peer I/O lease");
+    }
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
@@ -2920,9 +2925,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return NULL;
     }
-    void *nv_rs_dma_reg_pop_for_dev(void *d) {
+    void *nv_rs_dma_reg_pop_for_dev(void *d, bool (*eligible)(void *, void *)) {
         for (int i = 0; i < 16; i++) {
-            if (g_dma_slots[i].used && g_dma_slots[i].dev_ptr == d) {
+            if (g_dma_slots[i].used && g_dma_slots[i].dev_ptr == d &&
+                (!eligible || eligible(g_dma_slots[i].alloc_ptr, g_dma_slots[i].dm_ptr))) {
                 void *dm = g_dma_slots[i].dm_ptr;
                 g_dma_slots[i].used = false;
                 return dm;

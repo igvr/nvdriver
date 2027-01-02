@@ -1974,10 +1974,28 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
     retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
 }
 
+/// # Safety
+/// Caller holds the allocation lock. The predicate may inspect the record's live
+/// allocation and DMA map but must not re-enter the registry or change either object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+    dev_ptr: *mut c_void,
+    eligible: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool>,
+) -> *mut c_void {
+    // SAFETY: the allocation lock gives exclusive access to the ledger.
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    let mut cursor = 0;
+    retire_dma_record(DmaMapLedger::pop_for_retirement_if(
+        slots.as_mut_slice(),
+        dev_ptr as usize,
+        &mut cursor,
+        |rec| {
+            eligible.is_none_or(|check| {
+                // SAFETY: both pointers are live under the allocation lock; see caller contract.
+                unsafe { check(rec.alloc_ptr as *mut c_void, rec.dm_ptr as *mut c_void) }
+            })
+        },
+    ))
 }
 
 #[unsafe(no_mangle)]

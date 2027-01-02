@@ -584,6 +584,7 @@ struct mock_state {
     bool diag_wait_ok;
     int runtime_stop_calls;
     int runtime_stop_ret;
+    int rmapi_stop_ret;
     int runtime_stop_bounded_calls;
     bool runtime_stop_bounded_ok;
     int runtime_start_calls;
@@ -1066,7 +1067,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
-int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return 0; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return M.rmapi_stop_ret; }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     (void)gpu_id;
@@ -1594,18 +1595,19 @@ static void test_remove_peer_io_quiescence(void)
     /* Only a confirmed stop and immediate PCI DMA unmap permit peer retirement. Without a
      * confirmed stop, retained peer I/O maps are kept mapped before the device's unmap. */
     static const struct {
-        int stop_error, cleanup_error;
+        int rmapi_error, stop_error, cleanup_error;
         u32 quarantine;
         bool defer;
         int expected_notifications;
         int expected_keeps;
     } cases[] = {
-        { 0, 0, 0, false, 1, 0 },
-        { -EIO, 0, 0, false, 0, 1 },
-        { 0, -EIO, 0, false, 0, 1 },
-        { 0, 0, 2, false, 0, 1 }, /* NV_RS_PM_QUARANTINE_PERMANENT */
-        { 0, 0, 0, true, 0, 0 },
-        { -EIO, 0, 0, true, 0, 0 },
+        { 0, 0, 0, 0, false, 1, 0 },
+        { -EIO, 0, 0, 0, false, 0, 1 },
+        { 0, -EIO, 0, 0, false, 0, 1 },
+        { 0, 0, -EIO, 0, false, 0, 1 },
+        { 0, 0, 0, 2, false, 0, 1 }, /* NV_RS_PM_QUARANTINE_PERMANENT */
+        { 0, 0, 0, 0, true, 0, 0 },
+        { 0, -EIO, 0, 0, true, 0, 0 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct pci_dev pdev;
@@ -1614,6 +1616,7 @@ static void test_remove_peer_io_quiescence(void)
         reset_mock();
         init_test_pdev(&pdev, &bus);
         assert(M.registered_drv->probe(&pdev, NULL) == 0);
+        M.rmapi_stop_ret = cases[i].rmapi_error;
         M.runtime_stop_ret = cases[i].stop_error;
         M.suspend_cleanup_ret = cases[i].cleanup_error;
         M.quarantine_state = cases[i].quarantine;

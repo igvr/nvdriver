@@ -446,8 +446,6 @@ static void nv_rs_remove(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     int rmapi_stop_err = 0;
     bool rmapi_runtime_stopped = false;
-    int stop_err, clean_err;
-    u32 gpu_id;
 
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
@@ -500,10 +498,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
     /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
-    gpu_id = nv_rs_pdev_gpu_id(pdev);
-    if (nv_rs_ga10x_asleep(gpu_id))
-        (void)nv_rs_ga10x_sleep_restore(gpu_id, false);
-    nv_rs_ga10x_sleep_reserve(gpu_id, false);
+    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+        (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
+    nv_rs_ga10x_sleep_reserve(nv_rs_pdev_gpu_id(pdev), false);
     rmapi_stop_err = nv_rs_rmapi_node_gpu_remove(pdev, &rmapi_runtime_stopped);
     pci_set_drvdata(pdev, NULL);
 /* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
@@ -523,11 +520,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * GSP-RM session are torn down under nv_rs_rmapi_node_lock BEFORE
      * nv_rs_gpu_owner_remove() retires PCI access. */
     {
+        struct nv_rs_pci *lease;
         u64 session_id = nv_rs_gpu_owner_session_id(owner);
         bool runtime_stopped = false;
-
-        stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, &runtime_stopped);
-        clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        bool teardown_ok;
+        int stop_err = nv_rs_gpu_owner_runtime_stop_detail(owner, &runtime_stopped);
+        u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
@@ -544,36 +543,28 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this PCI session must then not be
          * returned to the allocator, including by the drain that runs when this module unloads. */
-        if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id,
-                                                   stop_err == 0 && clean_err == 0))
+        teardown_ok = stop_err == 0 && clean_err == 0;
+        if (!nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, session_id, teardown_ok))
             dev_warn(&pdev->dev,
                      "modeset DMA quiescence verdict table full during remove for GPU 0x%x\n",
                      gpu_id);
         nv_rs_modeset_clear_disp_instmem(gpu_id);
-    }
-#ifndef NV_RS_PCI_TEST_EDU
-    {
-        bool gpu_dma_quiesced = (stop_err == 0 && clean_err == 0 &&
-                                 nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE);
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
+        lease = nv_rs_gpu_owner_pci_get(owner);
         if (lease) {
+#ifndef NV_RS_PCI_TEST_EDU
             if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
-                /* Peer I/O maps the GPU may still use stay mapped (SD-323). */
-                if (!gpu_dma_quiesced)
+                bool quiesced = teardown_ok &&
+                    nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_NONE;
+
+                /* Retained BARs need a confirmed DMA stop before retirement (SD-323). */
+                if (!quiesced)
                     nv_rs_rmapi_keep_unquiesced_io_dma(lease);
                 nv_rs_rmapi_unmap_pci_dma(lease);
-                if (gpu_dma_quiesced)
+                if (quiesced)
                     nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);
             }
-            nv_rs_pci_put(lease);
-        }
-    }
 #endif
-    {
-        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-
-        if (lease) {
             nv_rs_pci_pm_holds_retire_all(lease);
             nv_rs_pci_put(lease);
         }

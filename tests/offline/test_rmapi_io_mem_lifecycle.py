@@ -752,8 +752,19 @@ struct nv_rs_rmapi_alloc {
 
 struct device { int tag; };
 
+struct nv_rs_pci {
+    struct device *dev;
+    void (*drained)(struct nv_rs_pci *);
+};
+static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci->dev; }
+static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { return pci->dev->tag; }
+static void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, void (*fn)(struct nv_rs_pci *)) {
+    assert(!pci->drained && !tls_alloc_lock_held);
+    pci->drained = fn;
+}
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
+    bool io_resource, io_wait_for_drain;
     u64 count;
     u64 map_bytes;
     u64 encoded[1];
@@ -825,32 +836,31 @@ static bool nv_rs_alloc_reg_mark_freed_and_put(u64 tok, void **ptr_out, u64 *cha
 static void nv_rs_rmapi_release_charge(u64 charge, bool user_pinned) {
     (void)charge; (void)user_pinned;
 }
+/* Several devices can hold maps of the same allocation. */
+static struct {
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_dma_map dm;
+} maps[5];
+static void *nv_rs_dma_reg_find(void *a, u32 gpu_id, void *dev) {
+    assert(tls_alloc_lock_held);
+    for (size_t i = 0; i < ARRAY_SIZE(maps); i++)
+        if (maps[i].alloc == a && maps[i].dm.dev == dev && (u32)maps[i].dm.dev->tag == gpu_id)
+            return &maps[i].dm;
+    return NULL;
+}
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc) {
     int d = atomic_load(&g_delay_destroy_us);
     if (d > 0) usleep((useconds_t)d);
+    for (size_t i = 0; i < ARRAY_SIZE(maps); i++) {
+        if (maps[i].alloc == alloc) {
+            assert(!maps[i].dm.io_wait_for_drain);
+            maps[i].alloc = NULL;
+        }
+    }
     atomic_fetch_add(&alloc->dma_unmaps, 1);
     if (alloc->token < LEDGER_CAP)
         atomic_fetch_add(&g_tok_dma_unmap_cnt[alloc->token], 1);
     atomic_fetch_add(&g_dma_unmap_total, 1);
-}
-
-/* DMA map registry for nv_rs_io_mem_keep_retained_for_dev: at most one map per token, on g_tok_dev. */
-static struct device *g_tok_dev[LEDGER_CAP];
-static struct nv_rs_rmapi_dma_map g_tok_dm[LEDGER_CAP];
-static bool g_tok_dm_registered[LEDGER_CAP];
-static void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *, void *), void *ctx) {
-    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
-    if (alloc->token < LEDGER_CAP && g_tok_dm_registered[alloc->token]) {
-        g_tok_dm[alloc->token].dev = g_tok_dev[alloc->token];
-        cb(&g_tok_dm[alloc->token], ctx);
-    }
-}
-static void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr) {
-    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
-    if (alloc->token >= LEDGER_CAP || !g_tok_dm_registered[alloc->token])
-        return NULL;
-    g_tok_dm_registered[alloc->token] = false;
-    return &g_tok_dm[alloc->token];
 }
 
 static u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token) {
@@ -1399,59 +1409,69 @@ static void test_scenario_5_retained_pending_retry_and_file_reuse(struct pci_dev
     nv_rs_io_mem_provider_unregister(prov);
 }
 
-/* PCI removal without confirmed GPU DMA quiescence: RETAINED_PENDING owners mapped on the removed
- * device leave the registry mapped and keep their leases; later retries retire only the others. */
+/* Removal of two GPUs sharing one BAR. Each binding must confirm its own drain,
+ * and a successful hardware drain still needs a successful RM/UVM retry. */
 static void test_scenario_9_unquiesced_removal_keeps_retained_maps(struct pci_dev *pdev, struct module *mod) {
     struct file f = { .refcnt = 1, .tag = 900 };
     struct test_priv tp = { .magic = 0x50ee7001ULL };
     struct nv_rs_io_mem_provider *prov = make_provider(pdev, &f, &tp, mod);
-    struct device gone = { .tag = 1 }, live = { .tag = 2 };
-    struct nv_rs_io_mem_owner *owner;
-    int unmaps_before[4];
+    struct device first = { .tag = 1 }, second = { .tag = 2 }, live = { .tag = 3 };
+    struct nv_rs_pci a = { .dev = &first }, b = { .dev = &second };
+    struct device *devices[] = { &first, &second, &first, &live, &second };
     u64 toks[4];
 
     g_walk_file = &f;
     g_walk_phys = pdev->bar_start[2];
     atomic_store(&g_revoke_decision, NV_RS_IO_REVOKE_RETAIN);
     atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_RETAIN);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4; i++)
         assert(nv_rs_rmapi_os_lookup_user_io(0x900000 + (u64)i * PAGE_SIZE, PAGE_SIZE >> 12, true, &toks[i]) == 0);
-        g_tok_dev[toks[i]] = (i & 1) ? &live : &gone;
-        g_tok_dm_registered[toks[i]] = true;
+    for (size_t i = 0; i < ARRAY_SIZE(maps); i++) {
+        maps[i].alloc = g_ledger[toks[i % 4]];
+        maps[i].dm.dev = devices[i];
+        maps[i].dm.io_resource = true;
+        assert(nv_rs_dma_can_unmap_dev(maps[i].alloc, &maps[i].dm));
     }
     assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
     for (int i = 0; i < 4; i++)
         drop_user_token(toks[i]);
-    assert(atomic_load(&tp.releases) == 0);
 
-    nv_rs_io_mem_keep_retained_for_dev(&gone);
-    for (int i = 0; i < 4; i++) {
-        assert(g_tok_dm_registered[toks[i]] == ((i & 1) != 0));
-        unmaps_before[i] = atomic_load(&g_tok_dma_unmap_cnt[toks[i]]);
-    }
-    /* Kept twice is still one strand, and the maps stay out of the registry. */
-    nv_rs_io_mem_keep_retained_for_dev(&gone);
+    nv_rs_rmapi_keep_unquiesced_io_dma(&a);
+    nv_rs_rmapi_keep_unquiesced_io_dma(&a);
+    nv_rs_rmapi_keep_unquiesced_io_dma(&b);
+    assert(a.drained && b.drained);
+    assert(maps[0].alloc->io_owner->pending_drains == 2);
+    for (size_t i = 0; i < ARRAY_SIZE(maps); i++)
+        assert(!nv_rs_dma_can_unmap_dev(maps[i].alloc, &maps[i].dm));
+    struct nv_rs_rmapi_dma_map ram = { .dev = &first };
+    assert(nv_rs_dma_can_unmap_dev(NULL, &ram));
 
+    /* A live retry and the stop of an unrelated GPU cannot authorize either drain. */
     atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_CLEANUP);
     mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_retry_io_retire_for_gpu_checked(1, true);
+    nv_rs_rmapi_retry_io_retire_for_gpu_checked(live.tag, true);
     mutex_unlock(&nv_rs_rmapi_lock);
     assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
-    assert(atomic_load(&tp.releases) == 2);
-    for (int i = 0; i < 4; i++)
-        assert(atomic_load(&g_tok_dma_unmap_cnt[toks[i]]) == unmaps_before[i] + ((i & 1) ? 1 : 0));
+    assert(atomic_load(&tp.releases) == 1 && !maps[3].alloc);
+    assert(maps[0].alloc && maps[1].alloc && maps[2].alloc && maps[4].alloc);
     assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 10) == -ETIMEDOUT);
 
-    /* The kept owners stay until reboot. Model it so the harness ends with nothing live. */
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    list_for_each_entry(owner, &nv_rs_io_mem_pending_retire_list, pending_node)
-        owner->stranded = false;
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_retry_io_retire_for_gpu_checked(1, true);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 2000) == 0);
+    a.drained(&a);
+    assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
+    assert(atomic_load(&tp.releases) == 2 && !maps[2].alloc);
+    assert(maps[0].alloc && maps[4].alloc && maps[0].alloc->io_owner->pending_drains == 1);
+    atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_RETAIN);
+    b.drained(&b);
+    assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
+    assert(atomic_load(&tp.releases) == 2 && maps[0].alloc && maps[1].alloc && maps[4].alloc);
+    atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_CLEANUP);
+    assert(nv_rs_io_mem_provider_revoke(prov) == 0);
+    assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 10) == 0);
     assert(atomic_load(&tp.releases) == 4);
+    for (size_t i = 0; i < ARRAY_SIZE(maps); i++)
+        assert(!maps[i].alloc);
+    for (int i = 0; i < 4; i++)
+        assert(atomic_load(&g_tok_dma_unmap_cnt[toks[i]]) == 1);
     nv_rs_io_mem_provider_unregister(prov);
 }
 
@@ -2010,9 +2030,11 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             "static const struct mmu_interval_notifier_ops nv_rs_io_mem_mni_ops = { .invalidate = nv_rs_io_mem_mni_invalidate };",
             extract_c_function(c_src, "nv_rs_rmapi_os_lookup_user_io"),
             extract_c_function(c_src, "nv_rs_rmapi_io_dma_read_4k"),
-            extract_c_block(c_src, r"^struct nv_rs_io_dev_match \{", r"^\};"),
-            extract_c_function(c_src, "nv_rs_io_dm_matches_dev"),
+            extract_c_function(c_src, "nv_rs_dma_can_unmap_dev"),
+            extract_c_function(c_src, "nv_rs_io_mem_set_drain_pending"),
             extract_c_function(c_src, "nv_rs_io_mem_keep_retained_for_dev"),
+            extract_c_function(c_src, "nv_rs_rmapi_peer_io_drained"),
+            extract_c_function(c_src, "nv_rs_rmapi_keep_unquiesced_io_dma"),
         ]
         # The host harness supplies the kernel types.
         h_clean = re.sub(r"^#include\s+<linux/types\.h>\s*$", "", h_src, flags=re.M)
