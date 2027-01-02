@@ -1,7 +1,7 @@
 """Exercise peer BAR import and teardown with pthreads on the host.
 
-The C provider and Rust owner states come from the driver. The harness supplies
-the FFI wrappers, workqueues, VMA walk, notifiers and GPU translation model.
+The C provider, Rust owner states and their FFI wrappers come from the driver.
+The harness supplies the workqueues, VMA walk, notifiers and GPU translation model.
 The C build enables ASan and UBSan when the compiler probe succeeds.
 """
 
@@ -72,119 +72,12 @@ def extract_rust_state_machine(source: str) -> str:
     return source[start:end]
 
 
-RUST_FFI_SHIM = r"""
-#![allow(dead_code)]
-
-RUST_STATE_MACHINE
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_invalidate_action(
-    state: *const u8,
-    revoked: *mut bool,
-) -> u8 {
-    if state.is_null() || revoked.is_null() {
-        return IoInvalidateAction::NoWait as u8;
-    }
-    let cur = IoOwnerState::from_raw(unsafe { *state });
-    cur.invalidate_action(unsafe { &mut *revoked }) as u8
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_publish(state: *mut u8, revoked: bool) -> bool {
-    if state.is_null() {
-        return false;
-    }
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    let ok = cur.publish(revoked);
-    unsafe { *state = cur as u8 };
-    ok
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_abort_activation(state: *mut u8) {
-    if state.is_null() {
-        return;
-    }
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    cur.abort_activation();
-    unsafe { *state = cur as u8 };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_take_release_work(
-    state: *const u8,
-    release_queued: *mut bool,
-) -> bool {
-    if state.is_null() || release_queued.is_null() {
-        return false;
-    }
-    let cur = IoOwnerState::from_raw(unsafe { *state });
-    cur.take_release_work(unsafe { &mut *release_queued })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_begin_revoke(state: *mut u8) -> u8 {
-    if state.is_null() {
-        return IoRevokeEntry::StillRetained as u8;
-    }
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    let entry = cur.begin_revoke();
-    unsafe { *state = cur as u8 };
-    entry as u8
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_begin_destroy(state: *mut u8) -> u8 {
-    if state.is_null() {
-        return IoDestroyEntry::KeepPending as u8;
-    }
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    let entry = cur.begin_destroy();
-    unsafe { *state = cur as u8 };
-    entry as u8
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_finish_revoke(state: *mut u8, decision: u32) {
-    if state.is_null() {
-        return;
-    }
-    let d = if decision == IoRevokeDecision::Cleanup as u32 {
-        IoRevokeDecision::Cleanup
-    } else {
-        IoRevokeDecision::Retain
-    };
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    cur.finish_revoke(d);
-    unsafe { *state = cur as u8 };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_finish_destroy(state: *mut u8) {
-    if state.is_null() {
-        return;
-    }
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    cur.finish_destroy();
-    unsafe { *state = cur as u8 };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_io_owner_finish_retry(state: *mut u8, decision: u32) -> bool {
-    if state.is_null() {
-        return false;
-    }
-    let d = if decision == IoRevokeDecision::Cleanup as u32 {
-        IoRevokeDecision::Cleanup
-    } else {
-        IoRevokeDecision::Retain
-    };
-    let mut cur = IoOwnerState::from_raw(unsafe { *state });
-    let ok = cur.finish_retry(d);
-    unsafe { *state = cur as u8 };
-    ok
-}
-"""
+def rust_owner_fixture(memory: str) -> str:
+    # Exercise the production FFI, including its pointer and lock contracts.
+    node = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+    start = node.rindex("/// # Safety", 0, node.index("unsafe fn with_io_owner_state<"))
+    end = node.index("\n/// Synchronously revokes all GPU PTEs", start)
+    return "#![allow(dead_code)]\n" + extract_rust_state_machine(memory) + "\n" + node[start:end]
 
 
 C_HARNESS_PREFIX = r"""
@@ -242,6 +135,8 @@ static inline void nv_rs_test_warn_args(int unused, ...) { (void)unused; }
 
 #define NV_RS_IO_REVOKE_CLEANUP 1u
 #define NV_RS_IO_REVOKE_RETAIN 2u
+#define NV_RS_IO_RETRY_DRAIN_AGAIN 3u
+#define NV_RS_IO_RETRY_DRAINED 2u
 #define NV_RS_IO_STATE_ACTIVATING 0u
 #define NV_RS_IO_STATE_ACTIVE 1u
 #define NV_RS_IO_STATE_REVOKING 2u
@@ -754,11 +649,11 @@ struct device { int tag; };
 
 struct nv_rs_pci {
     struct device *dev;
-    void (*drained)(struct nv_rs_pci *);
+    bool (*drained)(struct nv_rs_pci *);
 };
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci->dev; }
 static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { return pci->dev->tag; }
-static void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, void (*fn)(struct nv_rs_pci *)) {
+static void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, bool (*fn)(struct nv_rs_pci *)) {
     assert(!pci->drained && !tls_alloc_lock_held);
     pci->drained = fn;
 }
@@ -841,6 +736,16 @@ static struct {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map dm;
 } maps[5];
+static size_t nv_rs_dma_reg_slot_len(void) { return ARRAY_SIZE(maps); }
+static bool nv_rs_dma_reg_entry_at(size_t i, void **a, void **dev, void **dm, bool *sync) {
+    assert(tls_alloc_lock_held && i < ARRAY_SIZE(maps));
+    if (!maps[i].alloc) return false;
+    *a = maps[i].alloc;
+    *dev = maps[i].dm.dev;
+    *dm = &maps[i].dm;
+    if (sync) *sync = false;
+    return true;
+}
 static void *nv_rs_dma_reg_find(void *a, u32 gpu_id, void *dev) {
     assert(tls_alloc_lock_held);
     for (size_t i = 0; i < ARRAY_SIZE(maps); i++)
@@ -882,10 +787,19 @@ static u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token) {
     return dec;
 }
 static u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token,
-                                           bool hardware_quiesced) {
-    (void)node; (void)gpu_id;
+                                           u8 mode) {
+    (void)node;
     atomic_fetch_add(&g_retry_decide_calls, 1);
-    atomic_store(&g_last_retry_quiesced, hardware_quiesced);
+    atomic_store(&g_last_retry_quiesced, mode != 0);
+    if (mode == NV_RS_IO_RETRY_DRAINED) {
+        bool marked = false;
+        for (size_t i = 0; i < ARRAY_SIZE(maps); i++)
+            if (maps[i].alloc == g_ledger[token] && (u32)maps[i].dm.dev->tag == gpu_id)
+                marked = maps[i].dm.io_wait_for_drain;
+        assert(marked);
+        if (atomic_load(&g_retry_decision) == NV_RS_IO_REVOKE_RETAIN)
+            return NV_RS_IO_RETRY_DRAIN_AGAIN;
+    }
     u32 ov = (token < LEDGER_CAP) ? atomic_load(&g_tok_retry_override[token]) : 0;
     u32 dec = ov ? (ov - 1u) : atomic_load(&g_retry_decision);
     if (dec == NV_RS_IO_REVOKE_CLEANUP && token < LEDGER_CAP) {
@@ -1432,6 +1346,16 @@ static void test_scenario_9_unquiesced_removal_keeps_retained_maps(struct pci_de
         maps[i].dm.io_resource = true;
         assert(nv_rs_dma_can_unmap_dev(maps[i].alloc, &maps[i].dm));
     }
+    /* The failed stop precedes any provider revocation. Only the two owners
+     * mapped on this binding move to the pending list. */
+    assert(!nv_rs_io_mem_pending_count);
+    nv_rs_rmapi_keep_unquiesced_io_dma(&a);
+    assert(nv_rs_io_mem_pending_count == 2 && a.drained);
+    for (int i = 0; i < 4; i++) {
+        struct nv_rs_rmapi_alloc *alloc = maps[i].alloc;
+        assert(alloc->io_owner->state == ((i & 1) ? NV_RS_IO_STATE_ACTIVE : NV_RS_IO_STATE_RETAINED_PENDING));
+        assert(alloc->ledger_refs == ((i & 1) ? 1 : 2));
+    }
     assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
     for (int i = 0; i < 4; i++)
         drop_user_token(toks[i]);
@@ -1456,15 +1380,17 @@ static void test_scenario_9_unquiesced_removal_keeps_retained_maps(struct pci_de
     assert(maps[0].alloc && maps[1].alloc && maps[2].alloc && maps[4].alloc);
     assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 10) == -ETIMEDOUT);
 
-    a.drained(&a);
+    assert(a.drained(&a));
     assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
     assert(atomic_load(&tp.releases) == 2 && !maps[2].alloc);
     assert(maps[0].alloc && maps[4].alloc && maps[0].alloc->io_owner->pending_drains == 1);
     atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_RETAIN);
-    b.drained(&b);
+    assert(!b.drained(&b));
     assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
     assert(atomic_load(&tp.releases) == 2 && maps[0].alloc && maps[1].alloc && maps[4].alloc);
     atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_CLEANUP);
+    assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
+    assert(b.drained(&b));
     assert(nv_rs_io_mem_provider_revoke(prov) == 0);
     assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 10) == 0);
     assert(atomic_load(&tp.releases) == 4);
@@ -2024,6 +1950,7 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             extract_c_function(c_src, "nv_rs_io_mem_provider_wait_drained_timeout"),
             extract_c_function(c_src, "nv_rs_io_mem_provider_unregister"),
             extract_c_function(c_src, "nv_rs_rmapi_revoke_io_owner"),
+            extract_c_function(c_src, "nv_rs_io_mem_retry_pending"),
             extract_c_function(c_src, "nv_rs_rmapi_retry_io_retire_for_gpu_checked"),
             extract_c_function(c_src, "nv_rs_rmapi_retry_single_io_owner"),
             extract_c_function(c_src, "nv_rs_io_mem_mni_invalidate"),
@@ -2031,7 +1958,7 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             extract_c_function(c_src, "nv_rs_rmapi_os_lookup_user_io"),
             extract_c_function(c_src, "nv_rs_rmapi_io_dma_read_4k"),
             extract_c_function(c_src, "nv_rs_dma_can_unmap_dev"),
-            extract_c_function(c_src, "nv_rs_io_mem_set_drain_pending"),
+            extract_c_function(c_src, "nv_rs_io_mem_hold_locked"),
             extract_c_function(c_src, "nv_rs_io_mem_keep_retained_for_dev"),
             extract_c_function(c_src, "nv_rs_rmapi_peer_io_drained"),
             extract_c_function(c_src, "nv_rs_rmapi_keep_unquiesced_io_dma"),
@@ -2046,7 +1973,7 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             + C_HARNESS_TESTS
         )
 
-        rust_shim = RUST_FFI_SHIM.replace("RUST_STATE_MACHINE", extract_rust_state_machine(rs_src))
+        rust_shim = rust_owner_fixture(rs_src)
         rustc = os.environ.get("RUSTC", "rustc")
 
         with tempfile.TemporaryDirectory(prefix="peer_io_lifecycle_") as tmp:

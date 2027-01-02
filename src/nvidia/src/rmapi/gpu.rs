@@ -18423,7 +18423,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         all_confirmed
     }
 
-    /// Retry one GPU, or all GPUs for `gpu_id == 0`. A mapping on any other GPU still
+    /// Retry one GPU, or all GPUs for a live retry with `gpu_id == 0`. A mapping on any other GPU still
     /// prevents release of the token. A confirmed DMA stop (`hardware_quiesced`) lets the
     /// named GPU retire its records without issuing a TLB invalidate to a stopped engine.
     #[inline(never)]
@@ -18435,11 +18435,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     ) -> bool {
         let mut any_remaining = false;
         self.for_each_io_dma_map(token, |this, idx, rec| {
-            if gpu_id != 0 && rec.gpu != gpu_id {
+            if (gpu_id != 0 || hardware_quiesced) && rec.gpu != gpu_id {
                 any_remaining = true;
                 return;
             }
-            if hardware_quiesced && gpu_id != 0 {
+            if hardware_quiesced {
                 this.retire_pending_unmap_cleanup_at(idx, rec);
             } else if !this.try_retire_io_dma_map_at(idx, rec) {
                 any_remaining = true;

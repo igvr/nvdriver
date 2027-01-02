@@ -2495,7 +2495,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
     u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { return pci->id; }
-    void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, void (*drained)(struct nv_rs_pci *)) {
+    bool nv_rs_pci_retry_peer_io(void) { return false; }
+    void nv_rs_pci_retain_peer_io(struct nv_rs_pci *pci, bool (*drained)(struct nv_rs_pci *)) {
         (void)pci; (void)drained;
         assert(!"RAM teardown must not retain a peer I/O lease");
     }
@@ -2674,7 +2675,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token) {
         (void)node; (void)token; return 1;
     }
-    u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token, bool hw_quiesced) {
+    u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token, u8 hw_quiesced) {
         (void)node; (void)gpu_id; (void)token; (void)hw_quiesced; return 1;
     }
     int nv_rs_acpi_power_state(struct pci_dev *p) { (void)p; return 0; }

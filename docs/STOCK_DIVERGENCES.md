@@ -339,11 +339,12 @@ Existing entries keep their original numbers.
     If teardown is unconfirmed, the driver retains the DMA mapping and lease (`RETAINED_PENDING`, `-EBUSY`).
     A deferred UVM detach rechecks the VA space and root before UNSET. Even after DMA stops, a channel
     may still hold the old root. Its peer PTEs must be cleared before release so they cannot return on restart.
-    PCI removal skips `RETAINED_PENDING` BAR maps in the device DMA sweep. A failed runtime stop, failed
-    cleanup or PM quarantine keeps the mappings registered and the provider leased. The log says
-    `retaining peer I/O DMA and provider leases`. The old PCI binding stays pinned until its own DMA drain
-    succeeds or it disconnects. That confirmation retries RM and UVM retirement. A BAR shared across GPUs
-    waits for every outstanding drain and all translations to retire before the final unmap and release.
+    A failed runtime stop, failed cleanup or PM quarantine moves active BAR owners on that device to
+    `RETAINED_PENDING` before the device DMA sweep. The log says `retaining peer I/O DMA and provider leases`.
+    The old PCI binding stays pinned through its own DMA drain or disconnect. Only the marked mappings of
+    that binding can use this proof of stopped DMA. The GPU stays quarantined. If a reachable page table
+    cannot be cleared, the backing reclaim worker retries with the same proof and the binding still pinned.
+    A shared BAR waits for every outstanding drain and all translations to retire before unmap and release.
     Without a confirmed stop the lease can remain busy until reboot.
 - **Why** the [provider contract](../kernel-open/nvidia/io_mem_provider.h) matters. Holding a file or PCI device
   reference alone cannot prevent a peer driver from disabling BAR decode, resetting the device or reassigning

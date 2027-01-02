@@ -226,6 +226,8 @@ static_assert(offsetof(struct nv_rs_os_desc_pin, created_id) == 32,
               "nv_rs_os_desc_pin.created_id offset mismatch");
 #define NV_RS_IO_REVOKE_CLEANUP 1u
 #define NV_RS_IO_REVOKE_RETAIN 2u
+#define NV_RS_IO_RETRY_DRAIN_AGAIN 3u
+#define NV_RS_IO_RETRY_DRAINED 2u
 #define NV_RS_IO_STATE_ACTIVATING 0u
 #define NV_RS_IO_STATE_ACTIVE 1u
 #define NV_RS_IO_STATE_REVOKING 2u
@@ -258,8 +260,7 @@ extern void nv_rs_io_owner_finish_revoke(u8 *state, u32 decision);
 extern void nv_rs_io_owner_finish_destroy(u8 *state);
 extern bool nv_rs_io_owner_finish_retry(u8 *state, u32 decision);
 extern u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token);
-extern u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token,
-                                           bool hardware_quiesced);
+extern u32 nv_rs_rmapi_retry_io_retire_gpu(void *node, u32 gpu_id, u64 token, u8 mode);
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
@@ -506,8 +507,11 @@ void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
 static void nv_rs_uvm_backing_reclaim_workfn(struct work_struct *work)
 {
+    bool retry;
+
     nv_rs_uvm_reclaim_backings();
-    if (nv_rs_uvm_drain_deferred_work())
+    retry = nv_rs_uvm_drain_deferred_work();
+    if (nv_rs_pci_retry_peer_io() || retry)
         nv_rs_uvm_queue_backing_reclaim(true);
 }
 
@@ -1854,15 +1858,23 @@ static size_t nv_rs_io_mem_provider_next_batch(struct nv_rs_io_mem_provider *pro
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc);
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charge);
 
+struct nv_rs_io_drain {
+    struct device *dev;
+    bool retry;
+};
+
 /* Caller holds nv_rs_rmapi_lock and (outside EDU) nv_rs_uvm_lock. */
 static bool nv_rs_io_mem_try_retire_locked(struct nv_rs_io_mem_owner *owner,
                                            u32 gpu_id, bool hardware_quiesced,
+                                           struct nv_rs_io_drain *drain,
                                            struct nv_rs_rmapi_alloc **destroy_alloc_out,
                                            u64 *destroy_charge_out)
 {
     struct nv_rs_rmapi_alloc *alloc = NULL;
+    struct nv_rs_rmapi_dma_map *dm = NULL;
     u64 token = 0, charge = 0;
     bool destroy = false, retired = false, waiting = false;
+    u32 result;
 
     *destroy_alloc_out = NULL;
     *destroy_charge_out = 0;
@@ -1873,14 +1885,35 @@ static bool nv_rs_io_mem_try_retire_locked(struct nv_rs_io_mem_owner *owner,
         alloc = owner->retained_alloc;
         token = owner->token;
         waiting = owner->pending_drains != 0;
+        if (drain) {
+            dm = nv_rs_dma_reg_find(alloc, gpu_id, drain->dev);
+            if (!dm || !dm->io_wait_for_drain)
+                alloc = NULL;
+        }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!alloc || (waiting && !hardware_quiesced))
         return false;
-    /* A stopped GPU may retire its translations while another GPU still owes a drain.
-     * The RM and UVM locks keep the set of outstanding drains stable across the retry. */
-    if (nv_rs_rmapi_retry_io_retire_gpu(nv_rs_rmapi_state, gpu_id, token,
-                                        hardware_quiesced) != NV_RS_IO_REVOKE_CLEANUP || waiting)
+
+    /* Only the marked map of this binding may use its drain proof. The RM and
+     * UVM locks exclude retirement and the device sweep skips retained maps. */
+    result = nv_rs_rmapi_retry_io_retire_gpu(nv_rs_rmapi_state, gpu_id, token,
+                                             drain ? NV_RS_IO_RETRY_DRAINED : hardware_quiesced);
+    if (drain) {
+        if (result == NV_RS_IO_RETRY_DRAIN_AGAIN) {
+            drain->retry = true;
+            return false;
+        }
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        dm->io_wait_for_drain = false;
+        waiting = --owner->pending_drains != 0;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        /* Removal may have revoked an active owner shared with live GPUs.
+         * They still require their own PTE clear and TLB invalidate. */
+        if (!waiting && result == NV_RS_IO_REVOKE_RETAIN)
+            result = nv_rs_rmapi_retry_io_retire_gpu(nv_rs_rmapi_state, 0, token, false);
+    }
+    if (result != NV_RS_IO_REVOKE_CLEANUP || waiting)
         return false;
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -7198,7 +7231,7 @@ int nv_rs_io_mem_provider_revoke(struct nv_rs_io_mem_provider *provider)
 
             nv_rs_io_rm_uvm_lock();
             for (i = 0; i < n; i++) {
-                retired[i] = nv_rs_io_mem_try_retire_locked(batch[i], 0, false,
+                retired[i] = nv_rs_io_mem_try_retire_locked(batch[i], 0, false, NULL,
                                                             &destroy_allocs[i],
                                                             &destroy_charges[i]);
             }
@@ -7445,7 +7478,8 @@ static void nv_rs_rmapi_revoke_io_owner(struct nv_rs_io_mem_owner *owner, bool h
 /* The caller holds the RM lock and, outside the EDU guest, the UVM lock. A live
  * retry (gpu_id == 0 and hardware_quiesced == false) checks all GPUs. Rotate
  * visited owners to the tail with a pass stamp so each entry is checked once per pass. */
-void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced)
+static void nv_rs_io_mem_retry_pending(u32 gpu_id, bool hardware_quiesced,
+                                       struct nv_rs_io_drain *drain)
 {
     u64 pass = 0;
 
@@ -7483,12 +7517,17 @@ void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quies
             struct nv_rs_rmapi_alloc *destroy_alloc = NULL;
             u64 destroy_charge = 0;
 
-            if (nv_rs_io_mem_try_retire_locked(batch[i], gpu_id, hardware_quiesced,
+            if (nv_rs_io_mem_try_retire_locked(batch[i], gpu_id, hardware_quiesced, drain,
                                                &destroy_alloc, &destroy_charge))
                 nv_rs_io_mem_complete_retired(batch[i], destroy_alloc, destroy_charge);
             kref_put(&batch[i]->ref, nv_rs_io_mem_owner_free);
         }
     }
+}
+
+void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced)
+{
+    nv_rs_io_mem_retry_pending(gpu_id, hardware_quiesced, NULL);
 }
 
 static void nv_rs_rmapi_retry_single_io_owner(struct nv_rs_io_mem_owner *owner, bool have_rm_locks)
@@ -7499,7 +7538,7 @@ static void nv_rs_rmapi_retry_single_io_owner(struct nv_rs_io_mem_owner *owner, 
 
     if (!have_rm_locks)
         nv_rs_io_rm_uvm_lock();
-    retired = nv_rs_io_mem_try_retire_locked(owner, 0, false, &destroy_alloc, &destroy_charge);
+    retired = nv_rs_io_mem_try_retire_locked(owner, 0, false, NULL, &destroy_alloc, &destroy_charge);
     nv_rs_io_rm_uvm_unlock();
     if (retired)
         nv_rs_io_mem_complete_retired(owner, destroy_alloc, destroy_charge);
@@ -9346,34 +9385,32 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
 }
 
+/* Consumes one retained ledger reference under the allocation lock. Transfer
+ * it to the pending list once, even when two GPUs share this allocation. */
+static void nv_rs_io_mem_hold_locked(struct nv_rs_rmapi_alloc *alloc)
+{
+    struct nv_rs_io_mem_owner *owner = alloc->io_owner;
+    u64 charge = 0;
+
+    owner->revoked = true;
+    if (nv_rs_io_owner_begin_revoke(&owner->state) == NV_RS_IO_REVOKE_ENTRY_LEAD)
+        nv_rs_io_owner_finish_revoke(&owner->state, NV_RS_IO_REVOKE_RETAIN);
+    if (owner->state == NV_RS_IO_STATE_RETAINED_PENDING && !owner->retained_alloc) {
+        owner->retained_alloc = alloc;
+        nv_rs_io_mem_pending_add_locked(owner);
+        wake_up_all(&owner->revoke_wq);
+        return;
+    }
+    (void)nv_rs_alloc_reg_put_ptr(alloc, &charge);
+}
+
 static void nv_rs_rmapi_abandon_pages_locked(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc = nv_rs_alloc_reg_retain_any(token);
     u64 maps = 0, charge = 0;
 
     if (alloc && alloc->io_owner) {
-        struct nv_rs_io_mem_owner *owner = alloc->io_owner;
-        u8 entry;
-        bool kept_ref = false;
-
-        /* The GPU may still use this BAR. Keep a ledger reference for the retirement
-         * retry so final put cannot release the provider lease prematurely. */
-        owner->revoked = true;
-        entry = nv_rs_io_owner_begin_revoke(&owner->state);
-        if (entry == NV_RS_IO_REVOKE_ENTRY_LEAD)
-            nv_rs_io_owner_finish_revoke(&owner->state, NV_RS_IO_REVOKE_RETAIN);
-        if (owner->state == NV_RS_IO_STATE_RETAINED_PENDING) {
-            if (!owner->retained_alloc) {
-                owner->retained_alloc = alloc;
-                kept_ref = true;
-            }
-            nv_rs_io_mem_pending_add_locked(owner);
-            wake_up_all(&owner->revoke_wq);
-            pr_warn("nvidia_rs: peer I/O memory a GPU may still access is retained in RETAINED_PENDING for retirement on GPU quiescence (token %llx, phys %llx)\n",
-                    token, owner->phys);
-        }
-        if (!kept_ref)
-            (void)nv_rs_alloc_reg_put_ptr(alloc, &charge);
+        nv_rs_io_mem_hold_locked(alloc);
         return;
     }
     if (alloc)
@@ -9398,42 +9435,45 @@ void nv_rs_rmapi_os_abandon_pages(u64 token)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
-/* SD-323: the PCI lease pins this exact device through drain confirmation.
- * Serialize with retirement under both RM and UVM locks. The allocation lock
- * protects the registry and each map contributes to its owner's count once. */
-static bool nv_rs_io_mem_set_drain_pending(struct device *dev, u32 gpu_id, bool pending)
-{
-    struct nv_rs_io_mem_owner *owner;
-    bool changed = false;
-
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    list_for_each_entry(owner, &nv_rs_io_mem_pending_retire_list, pending_node) {
-        struct nv_rs_rmapi_dma_map *dm;
-
-        if (!owner->retained_alloc)
-            continue;
-        dm = nv_rs_dma_reg_find(owner->retained_alloc, gpu_id, dev);
-        if (!dm || dm->io_wait_for_drain == pending)
-            continue;
-        dm->io_wait_for_drain = pending;
-        if (pending)
-            owner->pending_drains++;
-        else
-            owner->pending_drains--;
-        changed = true;
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    return changed;
-}
-
+/* Failed removal can leave live clients attached. Inspect the DMA registry
+ * once under the allocation lock, including ACTIVE owners that have never
+ * entered the pending list. No new map can publish after slot removal. */
 static bool nv_rs_io_mem_keep_retained_for_dev(struct device *dev, u32 gpu_id)
 {
-    bool kept;
+    size_t i, len;
+    bool kept = false;
 
-    if (!dev || !READ_ONCE(nv_rs_io_mem_pending_count))
+    if (!dev)
         return false;
     nv_rs_io_rm_uvm_lock();
-    kept = nv_rs_io_mem_set_drain_pending(dev, gpu_id, true);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    len = nv_rs_dma_reg_slot_len();
+    for (i = 0; i < len; i++) {
+        struct nv_rs_rmapi_dma_map *dm;
+        struct nv_rs_rmapi_alloc *alloc;
+        struct nv_rs_io_mem_owner *owner;
+        void *alloc_ptr, *map_dev, *dm_ptr;
+
+        if (!nv_rs_dma_reg_entry_at(i, &alloc_ptr, &map_dev, &dm_ptr, NULL) || map_dev != dev)
+            continue;
+        dm = dm_ptr;
+        if (!dm->io_resource || dm->io_wait_for_drain)
+            continue;
+        alloc = alloc_ptr;
+        owner = alloc->io_owner;
+        if (owner && owner->state == NV_RS_IO_STATE_ACTIVE) {
+            struct nv_rs_rmapi_alloc *held = nv_rs_alloc_reg_retain_any(alloc->token);
+
+            if (held)
+                nv_rs_io_mem_hold_locked(held);
+        }
+        if (nv_rs_dma_can_unmap_dev(alloc, dm))
+            continue;
+        dm->io_wait_for_drain = true;
+        owner->pending_drains++;
+        kept = true;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     nv_rs_io_rm_uvm_unlock();
     if (kept)
         pr_warn("nvidia_rs: GPU 0x%x retaining peer I/O DMA and provider leases until confirmed drain or disconnect\n",
@@ -20175,14 +20215,14 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
                 domain, bus, slot, err);
 }
 
-static void nv_rs_rmapi_peer_io_drained(struct nv_rs_pci *pci)
+static bool nv_rs_rmapi_peer_io_drained(struct nv_rs_pci *pci)
 {
-    u32 gpu_id = nv_rs_pci_gpu_id(pci);
+    struct nv_rs_io_drain drain = { .dev = nv_rs_pci_device(pci) };
 
     nv_rs_io_rm_uvm_lock();
-    if (nv_rs_io_mem_set_drain_pending(nv_rs_pci_device(pci), gpu_id, false))
-        nv_rs_rmapi_retry_io_retire_for_gpu_checked(gpu_id, true);
+    nv_rs_io_mem_retry_pending(nv_rs_pci_gpu_id(pci), true, &drain);
     nv_rs_io_rm_uvm_unlock();
+    return !drain.retry;
 }
 
 void nv_rs_rmapi_keep_unquiesced_io_dma(struct nv_rs_pci *pci)

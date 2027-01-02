@@ -5422,7 +5422,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         bound.revoke_io_memory_mappings(token)
     }
 
-    /// Retry the selected GPU, or all GPUs for `gpu_id == 0`. Success requires every GPU
+    /// Retry the selected GPU, or all GPUs for a live retry with `gpu_id == 0`. Success requires every GPU
     /// to have retired its mappings for this token. A confirmed DMA stop (`hardware_quiesced`)
     /// allows retirement without issuing a TLB invalidate to the stopped GPU.
     #[inline(never)]

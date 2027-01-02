@@ -1876,26 +1876,33 @@ impl SysmemPageTree {
     }
 
     /// Retires `token` on a confirmed-stopped GPU without issuing a TLB invalidate.
-    /// Drops entries only when the tree cannot be reached after a restart (`lost_and_stopped()`
+    /// Drops entries only when the tree cannot be reached after a restart (lost video memory
     /// or already detached from RM) or every PTE of `token` is cleared in page-table memory
     /// with no pending split/orphan restore.
     #[inline(never)]
-    fn clear_io_token_while_stopped(&mut self, token: u64) -> bool {
+    fn clear_io_token_while_stopped(&mut self, token: u64, pci_drained: bool) -> bool {
         if self.io_maps.is_empty() {
             return true;
         }
         // A removed VA handle also has token 0 while a channel still owns the
         // root (PendingRootRetirement). That tree must be clean before restart.
-        if self.lost_and_stopped()
+        if self.vid_lost
             || (self.token == 0 && self.hold == TreeHold::PendingInvalidation)
         {
             self.drop_io_token(token);
             return true;
         }
+        // A removed binding has no live engine to service ensure_tlb_clean.
+        // Settle deferred writes only for a reachable tree containing this token.
+        if pci_drained
+            && (self.pending_orphan_clear.is_some() || self.pending_big_restore.is_some())
+            && self.io_maps.iter().any(|entry| entry.token == token)
+            && self.retry_pending_pt_writes().is_err()
+        {
+            return false;
+        }
         let mut all_cleared = true;
         let mut any_cleared = false;
-        let had_pending_restore =
-            self.pending_big_restore.is_some() || self.pending_orphan_clear.is_some();
         let len = self.io_maps.len();
         for i in 0..len {
             let entry = self.io_maps.as_slice()[i];
@@ -1903,7 +1910,6 @@ impl SysmemPageTree {
                 continue;
             }
             if self.clear_io_range(entry)
-                && !had_pending_restore
                 && self.pending_big_restore.is_none()
                 && self.pending_orphan_clear.is_none()
             {
@@ -4105,9 +4111,13 @@ impl SysmemPageTree {
         res
     }
 
-    fn ensure_tlb_clean(&mut self) -> Result<(), NvStatus> {
+    fn retry_pending_pt_writes(&mut self) -> Result<(), NvStatus> {
         self.retry_pending_big_restore()?;
-        self.retry_pending_orphan_clear()?;
+        self.retry_pending_orphan_clear()
+    }
+
+    fn ensure_tlb_clean(&mut self) -> Result<(), NvStatus> {
+        self.retry_pending_pt_writes()?;
         if !self.tlb_rollback_pending {
             return Ok(());
         }
@@ -4514,47 +4524,51 @@ pub(crate) unsafe fn revoke_io_token(token: u64) -> bool {
     all_confirmed
 }
 
-/// Retry one GPU's mappings or all GPUs when `gpu_id == 0`. Return true only
-/// when no active tree on any GPU retains the token.
+/// A failed clear on this GPU needs the stop proof again. A token still used only on
+/// another GPU returns Ok(false), so this binding can finish its part of retirement.
 ///
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock` and `nv_rs_uvm_lock`. Set `hardware_quiesced`
-/// only after confirming that the named GPU has stopped DMA.
+/// Caller holds the RM and UVM locks. A PCI drain names the exact binding and token
+/// whose transactions have stopped, even if the driver keeps the GPU quarantined.
 pub(crate) unsafe fn retry_io_retire_gpu(
     gpu_id: u32,
     token: u64,
     hardware_quiesced: bool,
-) -> bool {
+    pci_drained: bool,
+) -> Result<bool, ()> {
     if IO_MAPS_LIVE_HINT.load(Ordering::Acquire) == 0 {
-        return true;
+        return Ok(true);
     }
-    let mut any_remaining = false;
-    let quiesced_stop = hardware_quiesced
-        && gpu_id != 0
-        && !gpu_dma_retained(gpu_id)
-        && !gpu_dma_quarantined(gpu_id);
-    // SAFETY: caller holds `nv_rs_uvm_lock`, serializing `PAGE_TREES`.
+    let mut other_gpu = false;
+    let mut failed = false;
+    let stopped = pci_drained
+        || (hardware_quiesced
+            && gpu_id != 0
+            && !gpu_dma_retained(gpu_id)
+            && !gpu_dma_quarantined(gpu_id));
+    // SAFETY: caller holds nv_rs_uvm_lock, serializing PAGE_TREES.
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     for tree in trees.iter_mut() {
         if !tree.active || tree.io_maps.is_empty() {
             continue;
         }
-        if gpu_id != 0 && tree.gpu_id != gpu_id {
-            if tree.io_maps.iter().any(|m| m.token == token) {
-                any_remaining = true;
-            }
+        if (gpu_id != 0 || pci_drained) && tree.gpu_id != gpu_id {
+            other_gpu |= tree.io_maps.iter().any(|m| m.token == token);
             continue;
         }
-        if quiesced_stop {
-            if !tree.clear_io_token_while_stopped(token) {
-                any_remaining = true;
-            }
-        } else if !tree.revoke_io_token_with(token, SysmemPageTree::flush_tlb_or_latch) {
-            any_remaining = true;
+        if stopped {
+            failed |= !tree.clear_io_token_while_stopped(token, pci_drained);
+        } else {
+            failed |= !tree.revoke_io_token_with(token, SysmemPageTree::flush_tlb_or_latch);
         }
     }
-    !any_remaining
+    if failed {
+        Err(())
+    } else {
+        Ok(!other_gpu)
+    }
 }
+
 static mut PT_DMA_SCRATCH: [u64; 512] = [0; 512];
 static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
 /// Pages per `nv_rs_uvm_alloc_insert_pages` call (`NV_RS_UVM_INSERT_BATCH` in uvm_node.c).
@@ -4578,7 +4592,7 @@ fn gpu_dma_retained(_gpu_id: u32) -> bool {
 /// Whether GSP-RM ended on `gpu_id` without a confirmed stop of the GPU's DMA.
 #[cfg(not(nv_rs_edu_guest))]
 fn gpu_dma_quarantined(gpu_id: u32) -> bool {
-    crate::ga10x::dma_quarantined(gpu_id)
+    crate::gsp_bringup::dma_quarantined(gpu_id)
 }
 #[cfg(nv_rs_edu_guest)]
 fn gpu_dma_quarantined(_gpu_id: u32) -> bool {
@@ -26883,7 +26897,16 @@ pub(crate) mod tests {
                 f.batch_zeros = 0;
                 f.fail_nth_batch_zero = refused;
             });
-            assert_eq!(locked(|| tree.unmap_pde0_2m_run(p0, i0, 1, true)), refused.is_none());
+            if refused.is_none() {
+                // A whole-window peer unmap discharges the pending restore in this same call.
+                let _page_trees = PageTreesTestGuard::lock();
+                assert!(tree.reserve_io_maps(1));
+                tree.record_io_map(42, VA, PAGE_2M, true);
+                assert!(locked(|| tree.clear_io_token_while_stopped(42, false)));
+                assert!(tree.io_maps.is_empty());
+            } else {
+                assert!(!locked(|| tree.unmap_pde0_2m_run(p0, i0, 1, true)));
+            }
             fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
             assert_eq!(table_word(&tree, big, 0) != 0, refused == Some(0));
             assert_eq!(table_word(&tree, small, 0) != 0, refused == Some(1));
@@ -28268,7 +28291,7 @@ pub(crate) mod tests {
             trees.as_mut_slice()[held_slot].hold = TreeHold::Kept;
             trees.as_mut_slice()[held_slot].vid_lost = true;
             assert!(trees.as_slice()[held_slot].lost_and_stopped());
-            assert!(retry_io_retire_gpu(GPU, TOKEN, false));
+            assert_eq!(retry_io_retire_gpu(GPU, TOKEN, false, false), Ok(true));
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             assert!(trees.as_slice()[held_slot].io_maps.is_empty());
 
@@ -28677,8 +28700,8 @@ pub(crate) mod tests {
             );
 
             // A confirmed stop also retires trees with page tables in system memory.
-            assert!(!retry_io_retire_gpu(GPU, IO_TOK_OLD, false));
-            assert!(retry_io_retire_gpu(GPU, IO_TOK_OLD, true));
+            assert_eq!(retry_io_retire_gpu(GPU, IO_TOK_OLD, false, false), Err(()));
+            assert_eq!(retry_io_retire_gpu(GPU, IO_TOK_OLD, true, false), Ok(true));
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             assert!(trees.as_slice()[slot].io_maps.is_empty());
             let mut pools = SemaphorePoolTable::new();
@@ -28932,6 +28955,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pci_drain_retries_the_exact_quarantined_binding_until_reachable_ptes_clear() {
+        use nv_rs_core::rmapi::memory::IoRevokeDecision;
+
+        const GPU: u32 = 0x73a;
+        const TOKEN: u64 = 0x5c00_073a;
+        const VA: u64 = 0x6_0000_0000;
+        let _pool = rmapi_node::lock_test_engine_pool();
+        let _guard = crate::gsp_quarantine::test_quarantine_lock();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::gsp_bringup::reset_native_quarantine_for_test();
+            }
+        }
+        let _reset = Reset;
+        let node = rmapi_node::test_rmapi_node();
+        let trees = PageTreesTestGuard::lock();
+        for (gpu, lost) in [(GPU, true), (GPU, false), (GPU + 1, true)] {
+            let mut tree = tree_with_root(gpu);
+            assert!(tree.reserve_io_maps(1));
+            assert!(tree.map_page_4k(VA, 0x8a00_0000, false, Protection::ReadWrite, false));
+            tree.record_io_map(TOKEN, VA, PAGE_4K, true);
+            tree.vid_lost = lost;
+            trees.push(tree);
+        }
+        crate::gsp_bringup::mark_native_quarantine_for_test(GPU);
+        crate::gsp_bringup::mark_native_quarantine_for_test(GPU + 1);
+        let retry = |gpu, mode| {
+            // SAFETY: the fixture guards serialize the node, engine pool and page trees.
+            // Drained calls model a verified stop of only the named binding.
+            unsafe { rmapi_node::nv_rs_rmapi_retry_io_retire_gpu(node.node, gpu, TOKEN, mode) }
+        };
+        {
+            let _refused = RefusedPtStores::start();
+            assert_eq!(retry(GPU, rmapi_node::IO_RETRY_STOPPED), IoRevokeDecision::Retain as u32);
+            assert_eq!(retry(GPU, rmapi_node::IO_RETRY_DRAINED), rmapi_node::IO_RETRY_DRAIN_AGAIN);
+        }
+        assert_eq!(retry(GPU, rmapi_node::IO_RETRY_DRAINED), IoRevokeDecision::Retain as u32);
+        // SAFETY: the tree guard is held and no reference crosses a retry.
+        unsafe {
+            let all = (&*ptr::addr_of!(PAGE_TREES)).as_slice();
+            assert!(all[0].io_maps.is_empty() && all[1].io_maps.is_empty());
+            assert_eq!(read_pte(&all[1], VA), 0);
+            assert_eq!(all[2].io_maps.len(), 1);
+        }
+        assert_eq!(retry(GPU + 1, rmapi_node::IO_RETRY_DRAINED), IoRevokeDecision::Cleanup as u32);
+        assert!(crate::gsp_bringup::dma_quarantined(GPU));
+        assert!(crate::gsp_bringup::dma_quarantined(GPU + 1));
+    }
+
+    #[test]
     fn peer_io_quiesced_retire_clears_a_root_still_held_by_rm() {
         check_peer_io_quiesced_retirement(true);
     }
@@ -28980,15 +29054,15 @@ pub(crate) mod tests {
         };
         // SAFETY: serialized under `_page_trees`.
         unsafe {
-            assert!(!retry_io_retire_gpu(GPU, IO_TOK, true));
+            assert_eq!(retry_io_retire_gpu(GPU, IO_TOK, true, false), Err(()));
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             assert_eq!(trees.as_slice()[slot].io_maps.len(), 1);
             assert_eq!(read_pte(&trees.as_slice()[slot], BASE), 0);
 
-            // Once unresolved split/orphan state clears, quiesced retire succeeds cleanly.
-            trees.as_mut_slice()[slot].pending_orphan_clear = None;
-            assert!(retry_io_retire_gpu(GPU, IO_TOK, true));
+            // A PCI drain retries the orphan clear even with no live engine.
+            assert_eq!(retry_io_retire_gpu(GPU, IO_TOK, false, true), Ok(true));
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            assert!(trees.as_slice()[slot].pending_orphan_clear.is_none());
             assert!(trees.as_slice()[slot].io_maps.is_empty());
             trees.as_mut_slice()[slot].destroy(&mut pools);
         }
