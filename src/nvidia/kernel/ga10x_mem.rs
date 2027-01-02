@@ -3395,6 +3395,12 @@ impl Ga10xMem {
         self.map4k_flags(root, va, pa, sys, kind, false, false)
     }
 
+    // NV_MMU_VER3_PTE_ADDRESS_SYS spans bits 51:12, ADDRESS_VID spans 39:12.
+    fn v3_span_fits(pa: u64, last_off: u64, sys: bool) -> bool {
+        let limit = if sys { 1u64 << 52 } else { 1u64 << 40 };
+        pa.checked_add(last_off).is_some_and(|end| end < limit)
+    }
+
     /// Batched context-buffer mapper: maps `bytes` (4 KiB pages) from `pa` at `va` with explicit
     /// `sys` / `priv_only` / `read_only` flags, caching PD0/PT lookups across 512-entry chunks and
     /// writing MMU v2 PTEs via BAR1 WC burst writes.
@@ -3420,8 +3426,7 @@ impl Ga10xMem {
         pa.checked_add(bytes - 1).ok_or(EINVAL)?;
         pa.checked_add(last_off).ok_or(EINVAL)?;
         if self.v3 {
-            let max_pa = if sys { (1u64 << 52) - 1 } else { (1u64 << 40) - 1 };
-            if pa.checked_add(last_off).is_none_or(|end| end > max_pa) {
+            if !Self::v3_span_fits(pa, last_off, sys) {
                 return Err(EINVAL);
             }
             let pte = self.pte(pa, sys, 0, priv_only, read_only);
@@ -3570,7 +3575,7 @@ impl Ga10xMem {
             }
             let last_off = (pages_n - 1).checked_mul(0x1000).ok_or((EINVAL, 0))?;
             va.checked_add(last_off).ok_or((EINVAL, 0))?;
-            if phys_start.checked_add(last_off).is_none_or(|end| end >= (1u64 << 40)) {
+            if !Self::v3_span_fits(phys_start, last_off, sys) {
                 return Err((EINVAL, 0));
             }
             let mut v3t = V3RootTables { mem: self, root };
@@ -5909,6 +5914,28 @@ mod tests {
             let (_, after_pte, _) = mem.probe4k(root_b, va_2m + (pages_2m << 12));
             assert_eq!(before_pte, 0, "v3={v3} entry before 2M burst must stay unmapped");
             assert_eq!(after_pte, 0, "v3={v3} entry after 2M+tail burst must stay unmapped");
+            if v3 {
+                let edge = va_2m + (pages_2m + 1) * 0x1000;
+                for pa in [1u64 << 40, (1u64 << 52) - 0x1000] {
+                    assert_eq!(
+                        mem.map4k_range_sysmem_contig_flags_tracked(root_b, edge, pa, 1, 0, true, true),
+                        Ok(())
+                    );
+                    assert_eq!(mem.probe4k(root_b, edge).1, fw::v3_range_pte(pa, true, 0, true, true));
+                    mem.unmap4k_range(root_b, edge, 1).unwrap();
+                }
+                for (sys, limit) in [(true, 1u64 << 52), (false, 1u64 << 40)] {
+                    for (pa, pages) in [(limit, 1), (limit - 0x1000, 2)] {
+                        let result = if sys {
+                            mem.map4k_range_sysmem_contig_flags_tracked(root_b, edge, pa, pages, 0, false, true)
+                        } else {
+                            mem.map4k_range_vram_flags_tracked(root_b, edge, pa, pages, 0, false, true)
+                        };
+                        assert_eq!(result, Err((EINVAL, 0)));
+                        assert_eq!(mem.probe4k(root_b, edge).1, 0);
+                    }
+                }
+            }
             // No-op on zero bytes or zero pa; EINVAL on aligned or unaligned va/pa overflow
             // with zero partial table allocations.
             let used = mem.int_used;
