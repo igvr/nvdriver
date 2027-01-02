@@ -1284,6 +1284,13 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    fn page_dma_batch(&mut self, gpu: u32, pages: OsToken, first: u64, out: &mut [u64]) -> Result<(), NvStatus> {
+        // SAFETY: `out` is writable for its length; the C side takes its own lock.
+        match unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, pages, first, out.len() as u64, out.as_mut_ptr()) } {
+            0 => Ok(()),
+            error => Err(NvStatus(error)),
+        }
+    }
     fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
         let mut count = max;
         // SAFETY: only a kernel client reaches this, and its `out` holds `max` pointers or is null.
